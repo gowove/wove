@@ -223,8 +223,11 @@ func testRendersPage(t *testing.T, h harness) {
 func testRouting(t *testing.T, h harness) {
 	app := App{Pages: []PageRoute{
 		page("/countries/new", contract.Page{View: "new", NoLayout: true}),
+		page("/countries/new/form", contract.Page{View: "form", NoLayout: true}),
 		page("/countries/[code]", contract.Page{View: "[code]", NoLayout: true}),
+		page("/countries/[code]/edit", contract.Page{View: "edit", NoLayout: true}),
 		page("/countries/[...rest]", contract.Page{View: "[...rest]", NoLayout: true}),
+		page("/about/[...slug]", contract.Page{View: "about", NoLayout: true}),
 		page("/", contract.Page{View: "index", NoLayout: true}),
 	}}
 	handler, err := h.newEngine(withRecorder(app))
@@ -234,8 +237,15 @@ func testRouting(t *testing.T, h harness) {
 	for path, view := range map[string]string{
 		"/":                     "index",
 		"/countries/new":        "new",
+		"/countries/new/form":   "form",
 		"/countries/swe":        "[code]",
 		"/countries/swe/cities": "[...rest]",
+		// A dead-end static branch backtracks to the parameter: new/edit
+		// isn't a route, but [code]/edit is.
+		"/countries/new/edit": "edit",
+		// A catch-all also matches its parent, as in Nuxt.
+		"/about":              "about",
+		"/about/data/sources": "about",
 	} {
 		if res := do(t, handler, path); res.page.View != view {
 			t.Errorf("%s: view %q, want %q (status %d)", path, res.page.View, view, res.status)
@@ -355,6 +365,9 @@ func testRequired(t *testing.T, h harness) {
 	if res.status != 500 || res.kind != "error" {
 		t.Fatalf("status %d, kind %q: a failed required loader must give an error page", res.status, res.kind)
 	}
+	if strings.Contains(res.body, errPlain.Error()) {
+		t.Errorf("error page %q: internal error text must stay on the server in production (decision 0043)", res.body)
+	}
 	res = h.serve(App{Pages: []PageRoute{page("/", contract.Page{View: "index", Loaders: []contract.Loader{
 		failing("country", contract.Errorf(503, "Unavailable.", errPlain), true),
 	}})}}, "/")
@@ -364,10 +377,13 @@ func testRequired(t *testing.T, h harness) {
 }
 
 func testPanic(t *testing.T, h harness) {
-	boom := contract.Load[any]{Name: "boom", Func: func(context.Context, contract.Input) (any, error) { panic("bug") }}
+	boom := contract.Load[any]{Name: "boom", Func: func(context.Context, contract.Input) (any, error) { panic("secret bug detail") }}
 	res := h.serve(App{Pages: []PageRoute{page("/", contract.Page{View: "index", Loaders: []contract.Loader{boom}})}}, "/")
 	if res.status != 500 || res.kind != "error" {
 		t.Fatalf("status %d, kind %q: a panic must give a 500 error page", res.status, res.kind)
+	}
+	if strings.Contains(res.body, "secret bug detail") || strings.Contains(res.body, "goroutine") {
+		t.Errorf("error page %q: a panic's details must stay on the server in production", res.body)
 	}
 }
 
@@ -505,10 +521,11 @@ func testCancellation(t *testing.T, h harness) {
 }
 
 func testLayouts(t *testing.T, h harness) {
+	// A layout's name is its view file's name, and its declaration is
+	// optional (decisions 0022 and 0038): "wide" has a view but no declaration.
 	app := App{
 		Layouts: map[string]contract.Layout{
 			"default": {View: "default", Loaders: []contract.Loader{data("regions", "six")}},
-			"wide":    {View: "wide-layout"},
 		},
 		Pages: []PageRoute{
 			page("/", contract.Page{View: "index", Loaders: []contract.Loader{data("home", "welcome")}}),
@@ -527,8 +544,8 @@ func testLayouts(t *testing.T, h harness) {
 	if res.page.Props.Loaders["regions"].Data != "six" || res.page.Props.Loaders["home"].Data != "welcome" {
 		t.Errorf("layout and page loaders must both reach the view: %+v", res.page.Props.Loaders)
 	}
-	if res := do(t, handler, "/wide"); res.page.Layout != "wide-layout" {
-		t.Errorf("chosen layout: %q, want the layout's view wide-layout", res.page.Layout)
+	if res := do(t, handler, "/wide"); res.page.Layout != "wide" {
+		t.Errorf("chosen layout: %q, want wide, a layout file without a declaration", res.page.Layout)
 	}
 	res = do(t, handler, "/bare")
 	if res.page.Layout != "" {
@@ -613,6 +630,21 @@ func testMiddleware(t *testing.T, h harness) {
 	if res.status != 302 || res.location != "/login" {
 		t.Errorf("status %d, location %q: middleware can redirect", res.status, res.location)
 	}
+	res = h.serve(App{
+		Middleware: map[string]contract.Middleware{
+			"broken": func(ctx context.Context, _ *http.Request) (context.Context, error) { return ctx, errPlain },
+			"gone": func(ctx context.Context, _ *http.Request) (context.Context, error) {
+				return ctx, contract.ErrorPage(http.StatusGone, "Gone for good")
+			},
+		},
+		Pages: []PageRoute{
+			page("/broken", contract.Page{View: "broken", Middleware: []string{"broken"}}),
+			page("/gone", contract.Page{View: "gone", Middleware: []string{"gone"}}),
+		},
+	}, "/broken")
+	if res.status != 500 || res.kind != "error" || strings.Contains(res.body, errPlain.Error()) {
+		t.Errorf("failing middleware: status %d, body %q: a 500 error page without internal text", res.status, res.body)
+	}
 	if loaderRan.Load() {
 		t.Error("loaders must not run after middleware stopped the request")
 	}
@@ -672,6 +704,16 @@ func testStartupChecks(t *testing.T, h harness) {
 			Renderer: &recorder{layouts: []string{}},
 			Layouts:  map[string]contract.Layout{"default": {View: "default"}},
 			Pages:    index(contract.Page{View: "index"}),
+		},
+		"a declared layout whose view doesn't exist": {
+			Layouts: map[string]contract.Layout{"default": {View: "nosuchfile"}},
+			Pages:   index(contract.Page{View: "index"}),
+		},
+		"two routes that clash": {
+			Pages: []PageRoute{
+				page("/x/[a]", contract.Page{View: "a", NoLayout: true}),
+				page("/x/[b]", contract.Page{View: "b", NoLayout: true}),
+			},
 		},
 		"two pages on one route": {
 			Pages: []PageRoute{page("/a", contract.Page{View: "a", NoLayout: true}), page("/a", contract.Page{View: "b", NoLayout: true})},
