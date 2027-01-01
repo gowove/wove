@@ -24,9 +24,11 @@ Go 1.25 or later; the module pins its toolchain, so `go` downloads the right ver
 go test -race ./...     # tests, with the race detector
 scripts/coverage.sh     # coverage per layer: 90% for contract and engine, 80% for adapters
 scripts/fuzz.sh         # every fuzz target, briefly (FUZZTIME=15s)
+go test -run='^$' -bench=. -benchmem ./...   # micro-benchmarks
+scripts/bench-compare.sh main HEAD           # side by side against main, with benchstat
 ```
 
-CI also runs `gofmt`, `go vet`, staticcheck and govulncheck, with read-only modules.
+CI also runs `gofmt`, `go vet`, staticcheck and govulncheck, with read-only modules, and the benchmarks: compared with the base branch on pull requests, recorded on main. Measured results and machine profiles live in [`benchmarks/`](benchmarks/) (decision 0019).
 
 ## License
 
