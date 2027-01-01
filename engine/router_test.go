@@ -110,6 +110,18 @@ func TestStaticMatchDoesNotAllocate(t *testing.T) {
 	}
 }
 
+// The time budget: under 1 µs for a static route (testing.md). The measurement
+// is around 15 ns, so a noisy runner can't fail it by accident.
+func TestStaticMatchIsUnderOneMicrosecond(t *testing.T) {
+	if testing.Short() {
+		t.Skip("benchmark-based budget check")
+	}
+	result := testing.Benchmark(BenchmarkMatchStatic)
+	if ns := result.NsPerOp(); ns >= 1000 {
+		t.Fatalf("matching a static route takes %d ns, over the 1 µs budget", ns)
+	}
+}
+
 func BenchmarkMatchStatic(b *testing.B) {
 	rt := testRouter(b, "/", "/countries", "/countries/[code]", "/regions/[region]", "/about/[...slug]")
 	b.ReportAllocs()

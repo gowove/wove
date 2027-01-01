@@ -16,8 +16,10 @@
 //
 // A page template receives a View: .Title, .Props, and the functions data,
 // error, shared and json. A layout template receives the same, plus .Content,
-// the rendered page. The error template, error.html, receives .Status and
-// .Message.
+// the rendered page, and .Head, what the page defined in a {{define "head"}}
+// block, such as a meta description. (That block is specific to this adapter:
+// the contract's head is the title only in phase 1.) The error template,
+// error.html, receives .Status and .Message.
 package tmpl
 
 import (
@@ -88,6 +90,8 @@ type View struct {
 	Props contract.Props
 	// Content is the rendered page, for layouts.
 	Content template.HTML
+	// Head is the page's {{define "head"}} block, rendered, for layouts.
+	Head template.HTML
 }
 
 // ErrorView is what the error template receives.
@@ -142,31 +146,46 @@ func (r *Renderer) load(name string) (*template.Template, error) {
 }
 
 func (r *Renderer) execute(name string, props contract.Props, data any) ([]byte, error) {
+	body, _, err := r.executeWithHead(name, props, data)
+	return body, err
+}
+
+// executeWithHead renders a template, and its "head" block if it defines one.
+func (r *Renderer) executeWithHead(name string, props contract.Props, data any) (body, head []byte, err error) {
 	t, err := r.load(name)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	t, err = t.Clone()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	t = t.Funcs(r.funcs(props))
 	var buf bytes.Buffer
-	if err := t.Funcs(r.funcs(props)).Execute(&buf, data); err != nil {
-		return nil, fmt.Errorf("tmpl: rendering %s: %w", name, err)
+	if err := t.Execute(&buf, data); err != nil {
+		return nil, nil, fmt.Errorf("tmpl: rendering %s: %w", name, err)
 	}
-	return buf.Bytes(), nil
+	if h := t.Lookup("head"); h != nil {
+		var hbuf bytes.Buffer
+		if err := h.Execute(&hbuf, data); err != nil {
+			return nil, nil, fmt.Errorf("tmpl: rendering the head block of %s: %w", name, err)
+		}
+		head = hbuf.Bytes()
+	}
+	return buf.Bytes(), head, nil
 }
 
 // RenderPage implements contract.Renderer. The page is rendered into a buffer
 // first, so a template error is returned before anything is written.
 func (r *Renderer) RenderPage(w http.ResponseWriter, _ *http.Request, page contract.RenderedPage) error {
 	view := View{Title: page.Title, Props: page.Props}
-	body, err := r.execute("pages/"+page.View+Extension, page.Props, view)
+	body, head, err := r.executeWithHead("pages/"+page.View+Extension, page.Props, view)
 	if err != nil {
 		return err
 	}
 	if page.Layout != "" {
 		view.Content = template.HTML(body)
+		view.Head = template.HTML(head)
 		body, err = r.execute("layouts/"+page.Layout+Extension, page.Props, view)
 		if err != nil {
 			return err
