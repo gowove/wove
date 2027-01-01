@@ -79,6 +79,11 @@ func (e *Engine) Storage() Storage { return e.opts.Storage }
 
 // Page adds a page at a route pattern in Nuxt syntax, such as
 // "/countries/[code]" or "/about/[...slug]".
+//
+// The page's View is the path of its view file under the app's pages folder,
+// without the extension, for example "countries/[code]". (In a page
+// declaration, View is relative to the declaration's folder; the code
+// generator resolves it when it writes this registration, from phase 2.)
 func (e *Engine) Page(pattern string, page contract.Page) {
 	e.pages = append(e.pages, pageEntry{pattern: pattern, page: page})
 }

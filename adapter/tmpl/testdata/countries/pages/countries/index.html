@@ -1,0 +1,9 @@
+<h1>All countries</h1>
+<table>
+  <thead><tr><th>Country</th><th>Area</th></tr></thead>
+  <tbody>
+    {{- range data "countries"}}
+    <tr><td><a href="/countries/{{.Code}}">{{.Name}}</a></td><td>{{area .Area}}</td></tr>
+    {{- end}}
+  </tbody>
+</table>
