@@ -1,0 +1,13 @@
+# Test and build output
+*.test
+*.out
+coverage.*
+/dist/
+/bin/
+
+# Fuzzing caches stay local; found crashers are committed under testdata/fuzz.
+/.cache/
+
+.DS_Store
+.env
+.env.*
