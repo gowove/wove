@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -35,10 +36,28 @@ func Renderer(t *testing.T, h RendererHarness) {
 	t.Run("RendersLayout", func(t *testing.T) { testRenderLayout(t, h) })
 	t.Run("RendersErrorPagesWithStatus", func(t *testing.T) { testRenderErrorPage(t, h) })
 	t.Run("MountsDeclaredRoutes", func(t *testing.T) { testRoutes(t, h) })
+	t.Run("EscapesTitleAndMessages", func(t *testing.T) { testEscaping(t, h) })
+}
+
+func testEscaping(t *testing.T, h RendererHarness) {
+	rec := renderPage(t, h, contract.RenderedPage{Route: "/", View: h.PropsView, Title: "<b>bold</b>", Props: sampleProps()})
+	if strings.Contains(rec.Body.String(), "<b>bold</b>") {
+		t.Errorf("the title and data must be escaped, not written as markup:\n%s", rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	if err := h.New(t).RenderError(rec, httptest.NewRequest(http.MethodGet, "/", nil), 404, "<script>alert(1)</script>"); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(rec.Body.String(), "<script>alert(1)</script>") {
+		t.Errorf("an error message must be escaped:\n%s", rec.Body.String())
+	}
 }
 
 func testDescribe(t *testing.T, h RendererHarness) {
 	d := h.New(t).Describe()
+	if h.Layout != "" && !slices.Contains(d.Layouts, h.Layout) {
+		t.Errorf("layouts %v: the adapter must list the layout %q it can render", d.Layouts, h.Layout)
+	}
 	if d.Name == "" {
 		t.Error("an adapter must have a name")
 	}
@@ -60,6 +79,8 @@ func sampleProps() contract.Props {
 		Loaders: map[string]contract.Result{
 			"country":    {Data: map[string]any{"name": "Sweden", "area": float64(450295), "capital": []any{"Stockholm"}}},
 			"neighbours": {Data: []any{"Finland", "Norway"}},
+			// Data that would break out of a script or markup if not escaped.
+			"tricky": {Data: "</script><b>bold</b> & \"quotes\""},
 		},
 		Shared: map[string]any{"user": "ada"},
 	}
@@ -142,17 +163,29 @@ func testRenderErrorPage(t *testing.T, h RendererHarness) {
 		if rec.Code != status {
 			t.Errorf("error page status %d, want %d", rec.Code, status)
 		}
-		if rec.Body.Len() == 0 {
-			t.Errorf("error page %d is empty", status)
+		if !strings.Contains(rec.Body.String(), http.StatusText(status)) {
+			t.Errorf("error page %d doesn't show its message %q:\n%s", status, http.StatusText(status), rec.Body.String())
 		}
 	}
 }
 
 func testRoutes(t *testing.T, h RendererHarness) {
-	for _, route := range h.New(t).Describe().Routes {
+	routes := h.New(t).Describe().Routes
+	mux := http.NewServeMux()
+	for _, route := range routes {
 		if route.Handler == nil || route.Pattern == "" {
 			t.Errorf("route %+v: a declared route needs a pattern and a handler", route)
+			continue
 		}
+		mux.Handle(route.Pattern, route.Handler) // panics on an invalid pattern
+	}
+	for _, route := range routes {
+		// Request the route's own path; it must answer without panicking.
+		pattern := route.Pattern
+		if _, path, ok := strings.Cut(pattern, " "); ok {
+			pattern = path
+		}
+		mux.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, pattern, nil))
 	}
 }
 

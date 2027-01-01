@@ -82,10 +82,10 @@ func Errorf(status int, public string, err error) error {
 }
 
 // ErrorStatus returns the HTTP status an ordinary error carries: the status of
-// a StatusError it wraps, or 500.
+// a StatusError it wraps, if that's a 4xx or 5xx status, or 500.
 func ErrorStatus(err error) int {
 	var s *StatusError
-	if errors.As(err, &s) && s.Status != 0 {
+	if errors.As(err, &s) && s.Status >= 400 && s.Status <= 599 {
 		return s.Status
 	}
 	return http.StatusInternalServerError

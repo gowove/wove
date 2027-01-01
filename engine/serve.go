@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"runtime/debug"
+	"strings"
 
 	"github.com/gowove/wove/contract"
 )
@@ -27,7 +29,10 @@ func Params(r *http.Request) map[string]string {
 }
 
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	rt, params, ok := s.router.match(r.URL.Path)
+	rt, params, ok := s.router.match(r.URL.EscapedPath())
+	if ok {
+		params, ok = unescapeParams(params)
+	}
 	if !ok {
 		s.renderError(w, r, http.StatusNotFound, http.StatusText(http.StatusNotFound))
 		return
@@ -69,6 +74,26 @@ func (s *server) serveAPI(w http.ResponseWriter, r *http.Request, rt *route, par
 		}
 	}()
 	h.ServeHTTP(w, r.WithContext(ctx))
+}
+
+// unescapeParams decodes route parameters, which the router matched on the
+// escaped path so that %2F stays inside one parameter, as in Nuxt. A
+// parameter with a "." or ".." segment is refused (404), so it can't be used
+// to reach outside a folder.
+func unescapeParams(params map[string]string) (map[string]string, bool) {
+	for name, raw := range params {
+		v, err := url.PathUnescape(raw)
+		if err != nil {
+			return nil, false
+		}
+		for _, part := range strings.Split(v, "/") {
+			if part == "." || part == ".." {
+				return nil, false
+			}
+		}
+		params[name] = v
+	}
+	return params, true
 }
 
 // servePage runs a page's request flow: route middleware, then the loaders
@@ -132,24 +157,41 @@ func (s *server) servePage(w http.ResponseWriter, r *http.Request, rt *route, pa
 		props.Shared[v.SharedName()] = value
 	}
 
-	title := page.page.Head.Title
-	if page.page.Head.TitleFunc != nil {
-		title = page.page.Head.TitleFunc(props)
-	}
 	tw := &trackingWriter{ResponseWriter: w}
-	err := s.renderer.RenderPage(tw, r, contract.RenderedPage{
-		Route:  rt.pattern,
-		View:   page.view,
-		Layout: page.layoutView,
-		Title:  title,
-		Props:  props,
-	})
-	if err != nil {
+	panicMsg, err := s.render(tw, r, rt.pattern, page, props)
+	switch {
+	case panicMsg != "":
+		s.opts.Logger.Error("panic while rendering a page", "route", rt.pattern, "panic", panicMsg)
+		if !tw.wrote {
+			s.renderError(w, r, http.StatusInternalServerError, s.panicMessage(panicMsg))
+		}
+	case err != nil:
 		s.opts.Logger.Error("rendering a page failed", "route", rt.pattern, "error", err)
 		if !tw.wrote {
 			s.renderError(w, r, http.StatusInternalServerError, s.errorMessage(err))
 		}
 	}
+}
+
+// render computes the title and has the adapter render the page, turning a
+// panic in either into a message.
+func (s *server) render(w http.ResponseWriter, r *http.Request, pattern string, page *builtPage, props contract.Props) (panicMsg string, err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			panicMsg = fmt.Sprintf("%v\n%s", v, debug.Stack())
+		}
+	}()
+	title := page.page.Head.Title
+	if page.page.Head.TitleFunc != nil {
+		title = page.page.Head.TitleFunc(props)
+	}
+	return "", s.renderer.RenderPage(w, r, contract.RenderedPage{
+		Route:  pattern,
+		View:   page.view,
+		Layout: page.layoutView,
+		Title:  title,
+		Props:  props,
+	})
 }
 
 func runMiddleware(ctx context.Context, m contract.Middleware, r *http.Request) (next context.Context, panicMsg string, err error) {
@@ -190,6 +232,9 @@ func (s *server) writeStopOrError(w http.ResponseWriter, r *http.Request, err er
 }
 
 func (s *server) redirect(w http.ResponseWriter, r *http.Request, location string, status int) {
+	if status < 300 || status > 399 {
+		status = http.StatusFound
+	}
 	if rw, ok := s.renderer.(contract.RedirectWriter); ok && s.desc.Features.WritesRedirects {
 		if err := rw.WriteRedirect(w, r, location, status); err != nil {
 			s.opts.Logger.Error("the adapter failed to write a redirect", "error", err)
@@ -199,8 +244,22 @@ func (s *server) redirect(w http.ResponseWriter, r *http.Request, location strin
 	http.Redirect(w, r, location, status)
 }
 
+// renderError has the adapter render an error page. An invalid status becomes
+// 500, and if the adapter panics, a plain 500 is written instead.
 func (s *server) renderError(w http.ResponseWriter, r *http.Request, status int, message string) {
-	if err := s.renderer.RenderError(w, r, status, message); err != nil {
+	if status < 400 || status > 599 {
+		status = http.StatusInternalServerError
+	}
+	tw := &trackingWriter{ResponseWriter: w}
+	defer func() {
+		if v := recover(); v != nil {
+			s.opts.Logger.Error("panic while rendering an error page", "status", status, "panic", fmt.Sprint(v), "stack", string(debug.Stack()))
+			if !tw.wrote {
+				http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+			}
+		}
+	}()
+	if err := s.renderer.RenderError(tw, r, status, message); err != nil {
 		s.opts.Logger.Error("rendering an error page failed", "status", status, "error", err)
 	}
 }

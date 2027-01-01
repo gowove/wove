@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"regexp"
@@ -33,13 +34,13 @@ func (minimal) RenderPage(w http.ResponseWriter, _ *http.Request, p contract.Ren
 	if p.Layout != "" {
 		layout = `<div id="layout"></div>`
 	}
-	_, err = fmt.Fprintf(w, "<title>%s</title>%s<script id=\"props\">%s</script>", p.Title, layout, props)
+	_, err = fmt.Fprintf(w, "<title>%s</title>%s<script id=\"props\">%s</script>", html.EscapeString(p.Title), layout, props)
 	return err
 }
 
 func (minimal) RenderError(w http.ResponseWriter, _ *http.Request, status int, message string) error {
 	w.WriteHeader(status)
-	_, err := io.WriteString(w, message)
+	_, err := io.WriteString(w, html.EscapeString(message))
 	return err
 }
 

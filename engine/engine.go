@@ -93,7 +93,9 @@ func (e *Engine) Page(pattern string, page contract.Page) {
 	e.pages = append(e.pages, pageEntry{pattern: pattern, page: page})
 }
 
-// Layout adds a layout by name.
+// Layout declares a layout's loaders. A layout's name is its view file's name
+// (decision 0038), and the declaration is optional: a layout file the adapter
+// lists is used without one. layout.View defaults to name.
 func (e *Engine) Layout(name string, layout contract.Layout) {
 	e.layouts[name] = layout
 }
@@ -196,21 +198,35 @@ func (e *Engine) Build() (http.Handler, error) {
 		shared:   slices.Clone(e.shared),
 	}
 	var h http.Handler = s
+	if len(desc.Routes) > 0 {
+		h = adapterRoutes(desc.Routes, s)
+	}
+	// Public files are served first, before the adapter's routes and routing,
+	// like Nitro's public assets.
 	if e.opts.Public != nil {
 		h = publicFiles(e.opts.Public, h)
-	}
-	if len(desc.Routes) > 0 {
-		mux := http.NewServeMux()
-		for _, r := range desc.Routes {
-			mux.Handle(r.Pattern, r.Handler)
-		}
-		mux.Handle("/", s)
-		h = mux
 	}
 	for i := len(e.server) - 1; i >= 0; i-- {
 		h = e.server[i](h)
 	}
 	return h, nil
+}
+
+// adapterRoutes sends requests that match one of the adapter's routes to it,
+// and everything else to next. Only the adapter's own patterns go through
+// http.ServeMux, so the app's paths aren't cleaned or redirected by it.
+func adapterRoutes(routes []contract.Route, next http.Handler) http.Handler {
+	mux := http.NewServeMux()
+	for _, r := range routes {
+		mux.Handle(r.Pattern, r.Handler)
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, pattern := mux.Handler(r); pattern != "" {
+			mux.ServeHTTP(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (e *Engine) buildPage(p pageEntry, desc contract.Description) (*builtPage, error) {
@@ -231,20 +247,29 @@ func (e *Engine) buildPage(p pageEntry, desc contract.Description) (*builtPage, 
 		built.view = page.Path
 	}
 
+	// Layouts (decisions 0022 and 0038): a layout's name is its view file's
+	// name, and its declaration is optional. A declared layout's view must be
+	// one the adapter can render; so must a layout a page names explicitly.
+	// Only the default layout may be missing altogether, in an app without
+	// layouts, and then pages render without one.
 	var layout contract.Layout
 	hasLayout := false
 	if name := page.LayoutName(); name != "" {
-		l, ok := e.layouts[name]
+		l, declared := e.layouts[name]
+		view := name
+		if declared && l.View != "" {
+			view = l.View
+		}
+		canRender := slices.Contains(desc.Layouts, view)
 		switch {
-		case ok && !slices.Contains(desc.Layouts, name):
-			return nil, fmt.Errorf("%s: the %s adapter can't render the layout %q (is its view file missing?)", where, desc.Name, name)
-		case ok:
+		case canRender:
 			layout, hasLayout = l, true
-			built.layoutView = l.View
-		case name != contract.DefaultLayout:
+			built.layoutView = view
+		case declared:
+			return nil, fmt.Errorf("%s: the %s adapter can't render the layout %q: no view %q (is its view file missing?)", where, desc.Name, name, view)
+		case name != contract.DefaultLayout || page.Layout != "":
 			return nil, fmt.Errorf("%s: no layout named %q", where, name)
 		}
-		// A page without a declared default layout renders without one.
 	}
 
 	names := map[string]bool{}

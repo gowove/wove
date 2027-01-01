@@ -129,8 +129,8 @@ func TestAPIRoutes(t *testing.T) {
 		"/api/countries/err":        `{"error":{"message":"Internal Server Error","status":500}}`,
 		"/api/countries/busy":       `{"error":{"message":"Busy.","status":503}}`,
 		"/api/countries/panic":      `{"error":{"message":"Internal Server Error","status":500}}`,
-		"/api/countries/a?limit=x":  `{"error":{"message":"Limit: \"x\" isn't a whole number","status":400}}`,
-		"/api/countries/a?full=foo": `{"error":{"message":"Full: \"foo\" isn't true or false","status":400}}`,
+		"/api/countries/a?limit=x":  `{"error":{"message":"query parameter \"limit\": \"x\" isn't a whole number","status":400}}`,
+		"/api/countries/a?full=foo": `{"error":{"message":"query parameter \"full\": \"foo\" isn't true or false","status":400}}`,
 	} {
 		if got := strings.TrimSpace(serve(t, h, "GET", path, "").Body.String()); got != want {
 			t.Errorf("%s: %s, want %s", path, got, want)
@@ -350,13 +350,30 @@ func TestBuildErrors(t *testing.T) {
 	}
 }
 
-func TestDefaultLayoutIsOptional(t *testing.T) {
-	r := &fakeRenderer{}
+func TestLayouts(t *testing.T) {
+	// An app without layouts: pages render without one.
+	r := &fakeRenderer{desc: contract.Description{Name: "fake", Extension: ".fake"}}
 	e := newTestEngine(r, false)
 	e.Page("/", contract.Page{View: "index"})
 	serve(t, build(t, e), "GET", "/", "")
 	if r.lastPage.Layout != "" {
-		t.Errorf("layout %q: without a declared default layout, a page renders without one", r.lastPage.Layout)
+		t.Errorf("layout %q: an app without layouts renders pages without one", r.lastPage.Layout)
+	}
+
+	// A layout file without a declaration is used (decision 0022).
+	r = &fakeRenderer{}
+	e = newTestEngine(r, false)
+	e.Page("/", contract.Page{View: "index"})
+	serve(t, build(t, e), "GET", "/", "")
+	if r.lastPage.Layout != "default" {
+		t.Errorf("layout %q: the default layout file is used without a declaration", r.lastPage.Layout)
+	}
+
+	// A page naming a layout that doesn't exist is a build error, even the default.
+	e = newTestEngine(&fakeRenderer{desc: contract.Description{Name: "fake", Extension: ".fake"}}, false)
+	e.Page("/", contract.Page{View: "index", Layout: "default"})
+	if _, err := e.Build(); err == nil {
+		t.Error("a page that names the default layout explicitly needs it to exist")
 	}
 }
 
@@ -442,5 +459,149 @@ func TestPublicFiles(t *testing.T) {
 	}
 	if rec := serve(t, h, "GET", "/../etc/passwd", ""); rec.Code != 404 {
 		t.Errorf("paths outside the folder: %d", rec.Code)
+	}
+}
+
+func TestPublicFilesWithAdapterRoutes(t *testing.T) {
+	r := &fakeRenderer{desc: contract.Description{Name: "fake", Extension: ".fake", Routes: []contract.Route{{
+		Pattern: "GET /_assets/",
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "asset") }),
+	}}}}
+	e := engine.New(engine.Options{Renderer: r, Logger: quiet(), Public: fstest.MapFS{"robots.txt": {Data: []byte("hello")}}})
+	e.Page("/countries/[code]", contract.Page{View: "country"})
+	h := build(t, e)
+	if got := serve(t, h, "GET", "/robots.txt", "").Body.String(); got != "hello" {
+		t.Errorf("public file next to adapter routes: %q", got)
+	}
+	if got := serve(t, h, "GET", "/_assets/app.js", "").Body.String(); got != "asset" {
+		t.Errorf("adapter route: %q", got)
+	}
+	// The app's own paths aren't cleaned or redirected by the adapter's mux.
+	if rec := serve(t, h, "GET", "/countries/a%2Fb", ""); rec.Code != 200 {
+		t.Errorf("an app path next to adapter routes: %d", rec.Code)
+	}
+}
+
+func TestPublicIndexFiles(t *testing.T) {
+	r := &fakeRenderer{desc: contract.Description{Name: "fake", Extension: ".fake"}}
+	e := engine.New(engine.Options{Renderer: r, Logger: quiet(), Public: fstest.MapFS{"docs/index.html": {Data: []byte("<h1>docs</h1>")}}})
+	h := build(t, e)
+	for _, path := range []string{"/docs/", "/docs/index.html"} {
+		if rec := serve(t, h, "GET", path, ""); rec.Code != 200 || rec.Body.String() != "<h1>docs</h1>" {
+			t.Errorf("%s: %d %q", path, rec.Code, rec.Body)
+		}
+	}
+}
+
+func TestPanicsWhileRendering(t *testing.T) {
+	for name, configure := range map[string]func(e *engine.Engine, r *panicRenderer){
+		"title": func(e *engine.Engine, _ *panicRenderer) {
+			e.Page("/", contract.Page{View: "index", Head: contract.Head{TitleFunc: func(contract.Props) string {
+				panic("title bug")
+			}}})
+		},
+		"adapter page": func(e *engine.Engine, r *panicRenderer) {
+			r.panicPage = true
+			e.Page("/", contract.Page{View: "index"})
+		},
+		"adapter error page": func(e *engine.Engine, r *panicRenderer) {
+			r.panicError = true
+			r.panicPage = true
+			e.Page("/", contract.Page{View: "index"})
+		},
+	} {
+		r := &panicRenderer{}
+		e := engine.New(engine.Options{Renderer: r, Logger: quiet()})
+		configure(e, r)
+		if rec := serve(t, build(t, e), "GET", "/", ""); rec.Code != 500 {
+			t.Errorf("%s: status %d: a panic while rendering must give a 500", name, rec.Code)
+		}
+	}
+}
+
+type panicRenderer struct{ panicPage, panicError bool }
+
+func (p *panicRenderer) Describe() contract.Description {
+	return contract.Description{Name: "panic", Extension: ".p"}
+}
+
+func (p *panicRenderer) RenderPage(w http.ResponseWriter, _ *http.Request, _ contract.RenderedPage) error {
+	if p.panicPage {
+		panic("adapter bug")
+	}
+	_, err := io.WriteString(w, "ok")
+	return err
+}
+
+func (p *panicRenderer) RenderError(w http.ResponseWriter, _ *http.Request, status int, _ string) error {
+	if p.panicError {
+		panic("adapter error-page bug")
+	}
+	w.WriteHeader(status)
+	return nil
+}
+
+func TestInvalidStatuses(t *testing.T) {
+	stop := func(err error) contract.Loader {
+		return contract.Load[int]{Name: "x", Required: true, Func: func(context.Context, contract.Input) (int, error) { return 0, err }}
+	}
+	for err, want := range map[error]int{
+		contract.ErrorPage(0, "zero"):                  500,
+		contract.ErrorPage(42, "tiny"):                 500,
+		contract.Errorf(42, "tiny", errors.New("x")):   500,
+		contract.Errorf(302, "found", errors.New("x")): 500,
+		contract.Redirect("/next", 200):                302,
+	} {
+		e := newTestEngine(&fakeRenderer{}, false)
+		e.Page("/", contract.Page{View: "index", Loaders: []contract.Loader{stop(err)}})
+		if rec := serve(t, build(t, e), "GET", "/", ""); rec.Code != want {
+			t.Errorf("%v: status %d, want %d", err, rec.Code, want)
+		}
+	}
+}
+
+func TestPathParameters(t *testing.T) {
+	r := &fakeRenderer{}
+	var got map[string]string
+	e := newTestEngine(r, false)
+	echo := contract.Load[int]{Name: "echo", Func: func(_ context.Context, in contract.Input) (int, error) {
+		got = in.Params
+		return 0, nil
+	}}
+	e.Page("/c/[code]", contract.Page{View: "c", Loaders: []contract.Loader{echo}})
+	e.Page("/d/[...rest]", contract.Page{View: "d", Loaders: []contract.Loader{echo}})
+	h := build(t, e)
+	if rec := serve(t, h, "GET", "/c/a%2Fb", ""); rec.Code != 200 || got["code"] != "a/b" {
+		t.Errorf("an encoded slash stays in one parameter, as in Nuxt: %d %v", rec.Code, got)
+	}
+	if rec := serve(t, h, "GET", "/c/s%C3%B6der", ""); rec.Code != 200 || got["code"] != "söder" {
+		t.Errorf("parameters are decoded: %d %v", rec.Code, got)
+	}
+	for _, path := range []string{"/d/../../etc/passwd", "/d/a/./b", "/c/..", "/d/%2E%2E/x", "/c/a%2F..%2Fb"} {
+		got = nil
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != 404 || got != nil {
+			t.Errorf("%s: status %d, params %v: dot segments never reach a loader", path, rec.Code, got)
+		}
+	}
+}
+
+func TestAPIBodyLimitAndErrors(t *testing.T) {
+	type in struct {
+		Age int `json:"age"`
+	}
+	for _, dev := range []bool{false, true} {
+		e := newTestEngine(&fakeRenderer{}, dev)
+		engine.Post(e, "/api/p", func(context.Context, in) (int, error) { return 1, nil })
+		h := build(t, e)
+		rec := serve(t, h, "POST", "/api/p", `{"age":"old"}`)
+		if rec.Code != 400 || dev != strings.Contains(rec.Body.String(), "Go struct field") {
+			t.Errorf("dev %v: %d %s: Go's type details only in development", dev, rec.Code, rec.Body)
+		}
+		big := `{"age":1,"pad":"` + strings.Repeat("x", engine.MaxBodyBytes) + `"}`
+		if rec := serve(t, h, "POST", "/api/p", big); rec.Code != 400 {
+			t.Errorf("dev %v: a body over the limit: %d", dev, rec.Code)
+		}
 	}
 }
