@@ -1,7 +1,8 @@
 # Test and build output
 *.test
 *.out
-coverage.*
+/coverage.out
+/coverage.html
 /dist/
 /bin/
 
