@@ -119,6 +119,9 @@ func (s *server) servePage(w http.ResponseWriter, r *http.Request, rt *route, pa
 		ctx = next
 	}
 
+	// One scope per request, after middleware so shared calls see what it put
+	// on the context, for loaders sharing calls with contract.Once (decision 0052).
+	ctx = contract.WithRequestScope(ctx)
 	in := contract.Input{Params: params, Query: r.URL.Query()}
 	stop, outcomes := runLoaders(ctx, page.loaders, in)
 	if stop != nil {

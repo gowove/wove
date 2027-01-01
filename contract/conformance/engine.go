@@ -197,6 +197,7 @@ func Engine(t *testing.T, newEngine NewEngine) {
 		{"Title", testTitle},
 		{"RouteMiddleware", testMiddleware},
 		{"SharedValues", testShared},
+		{"LoadersShareRequestsWithOnce", testOnce},
 		{"StartupChecks", testStartupChecks},
 	}
 	for _, tt := range tests {
@@ -728,5 +729,80 @@ func testStartupChecks(t *testing.T, h harness) {
 				t.Errorf("the engine accepted %s; it must fail at startup with a clear error", name)
 			}
 		})
+	}
+}
+
+func testOnce(t *testing.T, h harness) {
+	var calls atomic.Int32
+	country := func(ctx context.Context) (string, error) {
+		calls.Add(1)
+		time.Sleep(20 * time.Millisecond)
+		return "Sweden", nil
+	}
+	shared := func(name string) contract.Loader {
+		return contract.Load[string]{Name: name, Func: func(ctx context.Context, _ contract.Input) (string, error) {
+			return contract.Once(ctx, "country:swe", country)
+		}}
+	}
+	app := App{
+		Layouts: map[string]contract.Layout{"default": {View: "default", Loaders: []contract.Loader{shared("layoutCountry")}}},
+		Pages:   []PageRoute{page("/", contract.Page{View: "index", Loaders: []contract.Loader{shared("country"), shared("neighbours")}})},
+	}
+	handler, err := h.newEngine(withRecorder(app))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := do(t, handler, "/")
+	for _, name := range []string{"layoutCountry", "country", "neighbours"} {
+		if res.page.Props.Loaders[name].Data != "Sweden" {
+			t.Errorf("%s: %+v", name, res.page.Props.Loaders[name])
+		}
+	}
+	if n := calls.Load(); n != 1 {
+		t.Errorf("the shared call ran %d times: loaders sharing a key call it once per request (decision 0052)", n)
+	}
+	do(t, handler, "/")
+	if n := calls.Load(); n != 2 {
+		t.Errorf("after two requests it ran %d times: sharing lasts one request", n)
+	}
+
+	// A loader that stops the page first must not cancel the shared call for
+	// a loader still waiting on it.
+	slowShared := func(ctx context.Context) (string, error) {
+		select {
+		case <-time.After(30 * time.Millisecond):
+			return "done", nil
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	app = App{Pages: []PageRoute{page("/", contract.Page{View: "index", Loaders: []contract.Loader{
+		contract.Load[string]{Name: "first", Func: func(ctx context.Context, _ contract.Input) (string, error) {
+			return contract.Once(ctx, "slow", slowShared)
+		}},
+		contract.Load[string]{Name: "second", Func: func(ctx context.Context, _ contract.Input) (string, error) {
+			return contract.Once(ctx, "slow", slowShared)
+		}},
+	}})}}
+	res = h.serve(app, "/")
+	for _, name := range []string{"first", "second"} {
+		if res.page.Props.Loaders[name].Data != "done" {
+			t.Errorf("%s: %+v: the shared call runs on the request's context", name, res.page.Props.Loaders[name])
+		}
+	}
+
+	// The shared call sees what route middleware put on the context.
+	app = App{
+		Middleware: map[string]contract.Middleware{"user": func(ctx context.Context, _ *http.Request) (context.Context, error) {
+			return context.WithValue(ctx, ctxKey("user"), "ada"), nil
+		}},
+		Pages: []PageRoute{page("/", contract.Page{View: "index", Middleware: []string{"user"}, Loaders: []contract.Loader{
+			contract.Load[any]{Name: "user", Func: func(ctx context.Context, _ contract.Input) (any, error) {
+				return contract.Once(ctx, "user", func(ctx context.Context) (any, error) { return ctx.Value(ctxKey("user")), nil })
+			}},
+		}})},
+	}
+	if res := h.serve(app, "/"); res.page.Props.Loaders["user"].Data != "ada" {
+		t.Errorf("shared call result %+v: it must see values route middleware provided", res.page.Props.Loaders["user"])
 	}
 }
