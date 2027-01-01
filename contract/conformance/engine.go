@@ -1,0 +1,690 @@
+package conformance
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gowove/wove/contract"
+)
+
+// App describes an app for the engine under test to serve. The suite builds an
+// App for each test; the engine turns it into an http.Handler.
+type App struct {
+	// Renderer is the suite's recording renderer. The engine must use it for
+	// every page and error page.
+	Renderer contract.Renderer
+	// Pages are the app's pages, with their route patterns in Nuxt syntax
+	// ("/countries/[code]", "/about/[...slug]").
+	Pages []PageRoute
+	// Layouts are the app's layouts by name.
+	Layouts map[string]contract.Layout
+	// Middleware is the app's named route middleware.
+	Middleware map[string]contract.Middleware
+	// Shared are the app's shared values.
+	Shared []contract.SharedValue
+	// Dev is true in development, where error messages show the error's text.
+	Dev bool
+}
+
+// PageRoute is one page and its route pattern.
+type PageRoute struct {
+	Pattern string
+	Page    contract.Page
+}
+
+// NewEngine builds an engine for app. It must return an error for an app the
+// contract forbids, such as duplicate shared-value names.
+type NewEngine func(app App) (http.Handler, error)
+
+// recorder is the suite's renderer. It answers a page with the rendered page as
+// JSON, and an error with its status and message.
+type recorder struct {
+	mu      sync.Mutex
+	pages   int
+	errors  int
+	layouts []string
+}
+
+func (r *recorder) Describe() contract.Description {
+	layouts := r.layouts
+	if layouts == nil {
+		layouts = []string{contract.DefaultLayout, "wide"}
+	}
+	return contract.Description{Name: "conformance", Extension: ".test", Layouts: layouts}
+}
+
+func (r *recorder) RenderPage(w http.ResponseWriter, _ *http.Request, page contract.RenderedPage) error {
+	r.mu.Lock()
+	r.pages++
+	r.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Conformance", "page")
+	return json.NewEncoder(w).Encode(page)
+}
+
+func (r *recorder) RenderError(w http.ResponseWriter, _ *http.Request, status int, message string) error {
+	r.mu.Lock()
+	r.errors++
+	r.mu.Unlock()
+	w.Header().Set("X-Conformance", "error")
+	w.WriteHeader(status)
+	_, err := io.WriteString(w, message)
+	return err
+}
+
+// rendered is a page as the recorder wrote it, decoded.
+type rendered struct {
+	Route  string
+	View   string
+	Layout string
+	Title  string
+	Props  struct {
+		Loaders map[string]struct {
+			Data  any                   `json:"data"`
+			Error *contract.ResultError `json:"error"`
+		}
+		Shared map[string]any
+	}
+}
+
+type response struct {
+	status   int
+	kind     string // "page", "error" or "" (written by the engine)
+	body     string
+	location string
+	page     rendered
+}
+
+type harness struct {
+	t         *testing.T
+	newEngine NewEngine
+}
+
+func (h harness) serve(app App, path string) response {
+	h.t.Helper()
+	if app.Renderer == nil {
+		app.Renderer = &recorder{}
+	}
+	handler, err := h.newEngine(app)
+	if err != nil {
+		h.t.Fatalf("building the engine: %v", err)
+	}
+	return do(h.t, handler, path)
+}
+
+func do(t *testing.T, handler http.Handler, path string) response {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	res := response{
+		status:   rec.Code,
+		kind:     rec.Header().Get("X-Conformance"),
+		body:     rec.Body.String(),
+		location: rec.Header().Get("Location"),
+	}
+	if res.kind == "page" {
+		if err := json.Unmarshal(rec.Body.Bytes(), &res.page); err != nil {
+			t.Fatalf("decoding the rendered page: %v", err)
+		}
+	}
+	return res
+}
+
+func page(pattern string, p contract.Page) PageRoute { return PageRoute{Pattern: pattern, Page: p} }
+
+func data(name string, value any) contract.Loader {
+	return contract.Load[any]{Name: name, Func: func(context.Context, contract.Input) (any, error) {
+		return value, nil
+	}}
+}
+
+func failing(name string, err error, required bool) contract.Loader {
+	return contract.Load[any]{Name: name, Required: required, Func: func(context.Context, contract.Input) (any, error) {
+		return nil, err
+	}}
+}
+
+// after returns a loader that waits d (or until cancelled), then returns err.
+func after(name string, d time.Duration, err error, required bool) contract.Loader {
+	return contract.Load[any]{Name: name, Required: required, Func: func(ctx context.Context, _ contract.Input) (any, error) {
+		select {
+		case <-time.After(d):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return name, err
+	}}
+}
+
+var errPlain = errors.New("the data source didn't answer")
+
+// Engine runs the page contract's conformance suite against an engine.
+func Engine(t *testing.T, newEngine NewEngine) {
+	h := harness{t: t, newEngine: newEngine}
+	tests := []struct {
+		name string
+		fn   func(t *testing.T, h harness)
+	}{
+		{"RendersPageWithLoaderData", testRendersPage},
+		{"RoutesStaticBeforeDynamicBeforeCatchAll", testRouting},
+		{"PassesParamsAndQuery", testParamsAndQuery},
+		{"UnmatchedURLIs404", testUnmatched},
+		{"LoadersRunInParallel", testParallel},
+		{"OrdinaryErrorIsAValue", testErrorValue},
+		{"ErrorMessagesArePublicInProduction", testPublicMessages},
+		{"RequiredLoaderFailureIsErrorPage", testRequired},
+		{"PanicIs500", testPanic},
+		{"ExplicitStops", testExplicitStops},
+		{"RankingOutermostLevelWins", testRankingLevel},
+		{"RankingExplicitStopBeatsRequiredFailure", testRankingKind},
+		{"RankingDeclaredOrder", testRankingOrder},
+		{"RankingPanicBeatsEverything", testRankingPanic},
+		{"RankingIsDeterministic", testRankingDeterministic},
+		{"CancelsLoadersThatCannotChangeTheOutcome", testCancellation},
+		{"LayoutsAndTheirLoaders", testLayouts},
+		{"Title", testTitle},
+		{"RouteMiddleware", testMiddleware},
+		{"SharedValues", testShared},
+		{"StartupChecks", testStartupChecks},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) { tt.fn(t, harness{t: t, newEngine: h.newEngine}) })
+	}
+}
+
+func testRendersPage(t *testing.T, h harness) {
+	res := h.serve(App{Pages: []PageRoute{
+		page("/countries", contract.Page{View: "countries", Loaders: []contract.Loader{data("countries", []any{"Sweden", "Norway"})}}),
+	}}, "/countries")
+	if res.status != 200 || res.kind != "page" {
+		t.Fatalf("status %d, kind %q, body %q", res.status, res.kind, res.body)
+	}
+	if res.page.Route != "/countries" || res.page.View != "countries" {
+		t.Errorf("route %q, view %q", res.page.Route, res.page.View)
+	}
+	got := res.page.Props.Loaders["countries"]
+	if got.Error != nil || fmt.Sprint(got.Data) != "[Sweden Norway]" {
+		t.Errorf("loader result %+v", got)
+	}
+}
+
+func testRouting(t *testing.T, h harness) {
+	app := App{Pages: []PageRoute{
+		page("/countries/new", contract.Page{View: "new", NoLayout: true}),
+		page("/countries/[code]", contract.Page{View: "[code]", NoLayout: true}),
+		page("/countries/[...rest]", contract.Page{View: "[...rest]", NoLayout: true}),
+		page("/", contract.Page{View: "index", NoLayout: true}),
+	}}
+	handler, err := h.newEngine(withRecorder(app))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for path, view := range map[string]string{
+		"/":                     "index",
+		"/countries/new":        "new",
+		"/countries/swe":        "[code]",
+		"/countries/swe/cities": "[...rest]",
+	} {
+		if res := do(t, handler, path); res.page.View != view {
+			t.Errorf("%s: view %q, want %q (status %d)", path, res.page.View, view, res.status)
+		}
+	}
+}
+
+func withRecorder(app App) App {
+	if app.Renderer == nil {
+		app.Renderer = &recorder{}
+	}
+	return app
+}
+
+func testParamsAndQuery(t *testing.T, h harness) {
+	echo := contract.Load[map[string]any]{Name: "echo", Func: func(_ context.Context, in contract.Input) (map[string]any, error) {
+		return map[string]any{"params": in.Params, "q": in.Query.Get("q")}, nil
+	}}
+	app := App{Pages: []PageRoute{
+		page("/countries/[code]", contract.Page{View: "[code]", Loaders: []contract.Loader{echo}}),
+		page("/about/[...slug]", contract.Page{View: "[...slug]", Loaders: []contract.Loader{echo}}),
+	}}
+	handler, err := h.newEngine(withRecorder(app))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := do(t, handler, "/countries/swe?q=hello")
+	if got := fmt.Sprint(res.page.Props.Loaders["echo"].Data); got != "map[params:map[code:swe] q:hello]" {
+		t.Errorf("dynamic: %s", got)
+	}
+	res = do(t, handler, "/about/data/sources")
+	if got := fmt.Sprint(res.page.Props.Loaders["echo"].Data); got != "map[params:map[slug:data/sources] q:]" {
+		t.Errorf("catch-all: %s", got)
+	}
+}
+
+func testUnmatched(t *testing.T, h harness) {
+	res := h.serve(App{Pages: []PageRoute{page("/", contract.Page{View: "index"})}}, "/no-such-page")
+	if res.status != 404 || res.kind != "error" {
+		t.Fatalf("status %d, kind %q: an unmatched URL must be a 404 rendered by the adapter", res.status, res.kind)
+	}
+}
+
+func testParallel(t *testing.T, h harness) {
+	// Each loader waits until the other has started. Run one after the other,
+	// they'd time out.
+	var started sync.WaitGroup
+	started.Add(2)
+	both := make(chan struct{})
+	go func() { started.Wait(); close(both) }()
+	wait := func(name string) contract.Loader {
+		return contract.Load[string]{Name: name, Func: func(ctx context.Context, _ contract.Input) (string, error) {
+			started.Done()
+			select {
+			case <-both:
+				return "ran together", nil
+			case <-time.After(2 * time.Second):
+				return "", errors.New("the other loader never started")
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}}
+	}
+	app := App{
+		Layouts: map[string]contract.Layout{"default": {View: "default", Loaders: []contract.Loader{wait("layout")}}},
+		Pages:   []PageRoute{page("/", contract.Page{View: "index", Loaders: []contract.Loader{wait("page")}})},
+	}
+	res := h.serve(app, "/")
+	for _, name := range []string{"layout", "page"} {
+		if r := res.page.Props.Loaders[name]; r.Error != nil || r.Data != "ran together" {
+			t.Errorf("%s: %+v: layout and page loaders must run in parallel", name, r)
+		}
+	}
+}
+
+func testErrorValue(t *testing.T, h harness) {
+	res := h.serve(App{Pages: []PageRoute{page("/", contract.Page{View: "index", Loaders: []contract.Loader{
+		data("country", "Sweden"),
+		failing("neighbours", errPlain, false),
+	}})}}, "/")
+	if res.status != 200 || res.kind != "page" {
+		t.Fatalf("status %d: an error that isn't required must not stop the page", res.status)
+	}
+	got := res.page.Props.Loaders["neighbours"]
+	if got.Data != nil || got.Error == nil || got.Error.Status != 500 {
+		t.Errorf("neighbours = %+v, want an error value with status 500", got)
+	}
+	if res.page.Props.Loaders["country"].Data != "Sweden" {
+		t.Errorf("the other loader's data must still arrive")
+	}
+}
+
+func testPublicMessages(t *testing.T, h harness) {
+	loaders := []contract.Loader{
+		failing("plain", errPlain, false),
+		failing("status", contract.Errorf(503, "Try again later.", errPlain), false),
+	}
+	app := App{Pages: []PageRoute{page("/", contract.Page{View: "index", Loaders: loaders})}}
+	prod := h.serve(app, "/")
+	if m := prod.page.Props.Loaders["plain"].Error.Message; m != "Internal Server Error" {
+		t.Errorf("production message %q: internal error text must stay on the server", m)
+	}
+	if e := prod.page.Props.Loaders["status"].Error; e.Status != 503 || e.Message != "Try again later." {
+		t.Errorf("status error = %+v", e)
+	}
+	app.Dev = true
+	dev := h.serve(app, "/")
+	if m := dev.page.Props.Loaders["plain"].Error.Message; !strings.Contains(m, errPlain.Error()) {
+		t.Errorf("development message %q should show the error's text", m)
+	}
+}
+
+func testRequired(t *testing.T, h harness) {
+	res := h.serve(App{Pages: []PageRoute{page("/", contract.Page{View: "index", Loaders: []contract.Loader{
+		failing("country", errPlain, true),
+	}})}}, "/")
+	if res.status != 500 || res.kind != "error" {
+		t.Fatalf("status %d, kind %q: a failed required loader must give an error page", res.status, res.kind)
+	}
+	res = h.serve(App{Pages: []PageRoute{page("/", contract.Page{View: "index", Loaders: []contract.Loader{
+		failing("country", contract.Errorf(503, "Unavailable.", errPlain), true),
+	}})}}, "/")
+	if res.status != 503 || res.body != "Unavailable." {
+		t.Fatalf("status %d, body %q: the error page must carry the error's status and public message", res.status, res.body)
+	}
+}
+
+func testPanic(t *testing.T, h harness) {
+	boom := contract.Load[any]{Name: "boom", Func: func(context.Context, contract.Input) (any, error) { panic("bug") }}
+	res := h.serve(App{Pages: []PageRoute{page("/", contract.Page{View: "index", Loaders: []contract.Loader{boom}})}}, "/")
+	if res.status != 500 || res.kind != "error" {
+		t.Fatalf("status %d, kind %q: a panic must give a 500 error page", res.status, res.kind)
+	}
+}
+
+func testExplicitStops(t *testing.T, h harness) {
+	notFound := h.serve(App{Pages: []PageRoute{page("/", contract.Page{View: "index", Loaders: []contract.Loader{
+		failing("country", contract.ErrorPage(404, "No such country"), false),
+	}})}}, "/")
+	if notFound.status != 404 || notFound.kind != "error" || notFound.body != "No such country" {
+		t.Errorf("error page: status %d, kind %q, body %q", notFound.status, notFound.kind, notFound.body)
+	}
+	redirect := h.serve(App{Pages: []PageRoute{page("/", contract.Page{View: "index", Loaders: []contract.Loader{
+		failing("old", contract.Redirect("/new", 301), false),
+	}})}}, "/")
+	if redirect.status != 301 || redirect.location != "/new" || redirect.kind != "" {
+		t.Errorf("redirect: status %d, location %q, kind %q: the engine writes redirects, never as pages",
+			redirect.status, redirect.location, redirect.kind)
+	}
+}
+
+// stopFrom returns the status that won, for ranking tests.
+func stopFrom(res response) int { return res.status }
+
+func testRankingLevel(t *testing.T, h harness) {
+	// The page stops first, but the layout's stop must win.
+	app := App{
+		Layouts: map[string]contract.Layout{"default": {View: "default", Loaders: []contract.Loader{
+			after("layout", 50*time.Millisecond, contract.ErrorPage(403, "Layout"), false),
+		}}},
+		Pages: []PageRoute{page("/", contract.Page{View: "index", Loaders: []contract.Loader{
+			failing("page", contract.ErrorPage(404, "Page"), false),
+		}})},
+	}
+	if s := stopFrom(h.serve(app, "/")); s != 403 {
+		t.Fatalf("status %d: the outermost level (layout) must win, and the engine must wait for it", s)
+	}
+}
+
+func testRankingKind(t *testing.T, h harness) {
+	app := App{Pages: []PageRoute{page("/", contract.Page{View: "index", Loaders: []contract.Loader{
+		failing("first", errPlain, true),
+		after("second", 20*time.Millisecond, contract.ErrorPage(410, "Gone"), false),
+	}})}}
+	if s := stopFrom(h.serve(app, "/")); s != 410 {
+		t.Fatalf("status %d: within a level, an explicit stop beats a required-loader failure", s)
+	}
+}
+
+func testRankingOrder(t *testing.T, h harness) {
+	app := App{Pages: []PageRoute{page("/", contract.Page{View: "index", Loaders: []contract.Loader{
+		after("first", 30*time.Millisecond, contract.ErrorPage(401, "First"), false),
+		failing("second", contract.ErrorPage(402, "Second"), false),
+	}})}}
+	if s := stopFrom(h.serve(app, "/")); s != 401 {
+		t.Fatalf("status %d: within the same kind, the first loader in declared order wins", s)
+	}
+}
+
+func testRankingPanic(t *testing.T, h harness) {
+	boom := contract.Load[any]{Name: "boom", Func: func(context.Context, contract.Input) (any, error) {
+		time.Sleep(10 * time.Millisecond)
+		panic("bug")
+	}}
+	app := App{
+		Layouts: map[string]contract.Layout{"default": {View: "default", Loaders: []contract.Loader{
+			after("layout", 40*time.Millisecond, contract.ErrorPage(403, "Layout"), false),
+		}}},
+		Pages: []PageRoute{page("/", contract.Page{View: "index", Loaders: []contract.Loader{boom}})},
+	}
+	if s := stopFrom(h.serve(app, "/")); s != 500 {
+		t.Fatalf("status %d: a panic ranks above every other stop", s)
+	}
+}
+
+func testRankingDeterministic(t *testing.T, h harness) {
+	jitter := func(name string, err error, required bool) contract.Loader {
+		return contract.Load[any]{Name: name, Required: required, Func: func(ctx context.Context, _ contract.Input) (any, error) {
+			select {
+			case <-time.After(time.Duration(rand.IntN(3000)) * time.Microsecond):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return nil, err
+		}}
+	}
+	app := App{
+		Layouts: map[string]contract.Layout{"default": {View: "default", Loaders: []contract.Loader{
+			jitter("layoutFail", errPlain, true),
+			jitter("layoutOK", nil, false),
+		}}},
+		Pages: []PageRoute{page("/", contract.Page{View: "index", Loaders: []contract.Loader{
+			jitter("pageStop", contract.ErrorPage(404, "Page"), false),
+			jitter("pageRedirect", contract.Redirect("/x", 302), false),
+		}})},
+	}
+	handler, err := h.newEngine(withRecorder(app))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The layout's required failure outranks the page's explicit stops.
+	for i := 0; i < 50; i++ {
+		if res := do(t, handler, "/"); res.status != 500 {
+			t.Fatalf("run %d: status %d: the outcome must not depend on which loader finishes first", i, res.status)
+		}
+	}
+}
+
+func testCancellation(t *testing.T, h harness) {
+	cancelled := make(chan struct{})
+	slow := contract.Load[any]{Name: "slow", Func: func(ctx context.Context, _ contract.Input) (any, error) {
+		select {
+		case <-ctx.Done():
+			close(cancelled)
+			return nil, ctx.Err()
+		case <-time.After(5 * time.Second):
+			return nil, nil
+		}
+	}}
+	app := App{Pages: []PageRoute{page("/", contract.Page{View: "index", Loaders: []contract.Loader{
+		failing("stop", contract.ErrorPage(404, "Stop"), false),
+		slow,
+	}})}}
+	start := time.Now()
+	res := h.serve(app, "/")
+	if res.status != 404 {
+		t.Fatalf("status %d", res.status)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatal("the engine waited for a loader that can't change the outcome")
+	}
+	select {
+	case <-cancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("a loader that can't change the outcome must be cancelled")
+	}
+}
+
+func testLayouts(t *testing.T, h harness) {
+	app := App{
+		Layouts: map[string]contract.Layout{
+			"default": {View: "default", Loaders: []contract.Loader{data("regions", "six")}},
+			"wide":    {View: "wide-layout"},
+		},
+		Pages: []PageRoute{
+			page("/", contract.Page{View: "index", Loaders: []contract.Loader{data("home", "welcome")}}),
+			page("/wide", contract.Page{View: "wide", Layout: "wide"}),
+			page("/bare", contract.Page{View: "bare", NoLayout: true}),
+		},
+	}
+	handler, err := h.newEngine(withRecorder(app))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := do(t, handler, "/")
+	if res.page.Layout != "default" {
+		t.Errorf("layout %q, want default", res.page.Layout)
+	}
+	if res.page.Props.Loaders["regions"].Data != "six" || res.page.Props.Loaders["home"].Data != "welcome" {
+		t.Errorf("layout and page loaders must both reach the view: %+v", res.page.Props.Loaders)
+	}
+	if res := do(t, handler, "/wide"); res.page.Layout != "wide-layout" {
+		t.Errorf("chosen layout: %q, want the layout's view wide-layout", res.page.Layout)
+	}
+	res = do(t, handler, "/bare")
+	if res.page.Layout != "" {
+		t.Errorf("opted-out page has layout %q", res.page.Layout)
+	}
+	if _, ok := res.page.Props.Loaders["regions"]; ok {
+		t.Error("a page without a layout must not run the layout's loaders")
+	}
+}
+
+func testTitle(t *testing.T, h harness) {
+	app := App{Pages: []PageRoute{
+		page("/fixed", contract.Page{View: "fixed", Head: contract.Head{Title: "Fixed"}}),
+		page("/computed", contract.Page{View: "computed",
+			Loaders: []contract.Loader{data("name", "Sweden")},
+			Head: contract.Head{Title: "ignored", TitleFunc: func(p contract.Props) string {
+				name, _ := contract.Data[any](p, "name")
+				return fmt.Sprint(name) + " – Countries"
+			}},
+		}),
+	}}
+	handler, err := h.newEngine(withRecorder(app))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res := do(t, handler, "/fixed"); res.page.Title != "Fixed" {
+		t.Errorf("fixed title %q", res.page.Title)
+	}
+	if res := do(t, handler, "/computed"); res.page.Title != "Sweden – Countries" {
+		t.Errorf("computed title %q", res.page.Title)
+	}
+}
+
+type ctxKey string
+
+func testMiddleware(t *testing.T, h harness) {
+	var order []string
+	var mu sync.Mutex
+	note := func(s string) { mu.Lock(); order = append(order, s); mu.Unlock() }
+	var loaderRan atomic.Bool
+	app := App{
+		Middleware: map[string]contract.Middleware{
+			"first": func(ctx context.Context, _ *http.Request) (context.Context, error) {
+				note("first")
+				return context.WithValue(ctx, ctxKey("user"), "ada"), nil
+			},
+			"second": func(ctx context.Context, _ *http.Request) (context.Context, error) {
+				note("second")
+				return ctx, nil
+			},
+			"auth": func(ctx context.Context, _ *http.Request) (context.Context, error) {
+				return ctx, contract.Redirect("/login", 0)
+			},
+		},
+		Pages: []PageRoute{
+			page("/", contract.Page{View: "index", Middleware: []string{"first", "second"}, Loaders: []contract.Loader{
+				contract.Load[any]{Name: "user", Func: func(ctx context.Context, _ contract.Input) (any, error) {
+					note("loader")
+					return ctx.Value(ctxKey("user")), nil
+				}},
+			}}),
+			page("/private", contract.Page{View: "private", Middleware: []string{"auth"}, Loaders: []contract.Loader{
+				contract.Load[any]{Name: "secret", Func: func(context.Context, contract.Input) (any, error) {
+					loaderRan.Store(true)
+					return "secret", nil
+				}},
+			}}),
+		},
+	}
+	handler, err := h.newEngine(withRecorder(app))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := do(t, handler, "/")
+	if got := strings.Join(order, ","); got != "first,second,loader" {
+		t.Errorf("order %q: route middleware runs in its declared order, before the loaders", got)
+	}
+	if res.page.Props.Loaders["user"].Data != "ada" {
+		t.Errorf("a value middleware puts on the context must reach the loaders")
+	}
+	res = do(t, handler, "/private")
+	if res.status != 302 || res.location != "/login" {
+		t.Errorf("status %d, location %q: middleware can redirect", res.status, res.location)
+	}
+	if loaderRan.Load() {
+		t.Error("loaders must not run after middleware stopped the request")
+	}
+}
+
+func testShared(t *testing.T, h harness) {
+	app := App{
+		Middleware: map[string]contract.Middleware{
+			"user": func(ctx context.Context, _ *http.Request) (context.Context, error) {
+				return context.WithValue(ctx, ctxKey("user"), "ada"), nil
+			},
+		},
+		Shared: []contract.SharedValue{
+			contract.Share[string]{Name: "user", Func: func(ctx context.Context) string {
+				v, _ := ctx.Value(ctxKey("user")).(string)
+				return v
+			}},
+			contract.Share[int]{Name: "year", Func: func(context.Context) int { return 2027 }},
+		},
+		Pages: []PageRoute{page("/", contract.Page{View: "index", Middleware: []string{"user"}})},
+	}
+	res := h.serve(app, "/")
+	if res.page.Props.Shared["user"] != "ada" || res.page.Props.Shared["year"] != float64(2027) {
+		t.Errorf("shared values %+v: every shared value must reach the page, reading what middleware provided", res.page.Props.Shared)
+	}
+}
+
+func testStartupChecks(t *testing.T, h harness) {
+	index := func(p contract.Page) []PageRoute { return []PageRoute{page("/", p)} }
+	cases := map[string]App{
+		"duplicate shared-value names": {
+			Shared: []contract.SharedValue{
+				contract.Share[int]{Name: "user", Func: func(context.Context) int { return 1 }},
+				contract.Share[int]{Name: "user", Func: func(context.Context) int { return 2 }},
+			},
+			Pages: index(contract.Page{View: "index"}),
+		},
+		"a page loader named like a layout loader": {
+			Layouts: map[string]contract.Layout{"default": {View: "default", Loaders: []contract.Loader{data("regions", 1)}}},
+			Pages:   index(contract.Page{View: "index", Loaders: []contract.Loader{data("regions", 2)}}),
+		},
+		"two loaders with one name": {
+			Pages: index(contract.Page{View: "index", Loaders: []contract.Loader{data("a", 1), data("a", 2)}}),
+		},
+		"a required deferred loader": {
+			Pages: index(contract.Page{View: "index", Loaders: []contract.Loader{
+				contract.Load[int]{Name: "a", Required: true, Deferred: true},
+			}}),
+		},
+		"unknown route middleware": {
+			Pages: index(contract.Page{View: "index", Middleware: []string{"nope"}}),
+		},
+		"a missing layout": {
+			Pages: index(contract.Page{View: "index", Layout: "missing"}),
+		},
+		"a layout the adapter can't render": {
+			Renderer: &recorder{layouts: []string{}},
+			Layouts:  map[string]contract.Layout{"default": {View: "default"}},
+			Pages:    index(contract.Page{View: "index"}),
+		},
+		"two pages on one route": {
+			Pages: []PageRoute{page("/a", contract.Page{View: "a", NoLayout: true}), page("/a", contract.Page{View: "b", NoLayout: true})},
+		},
+		"a page with both View and Path": {
+			Pages: index(contract.Page{View: "index", Path: "index", NoLayout: true}),
+		},
+	}
+	for name, app := range cases {
+		t.Run(strings.ReplaceAll(name, " ", "_"), func(t *testing.T) {
+			if _, err := h.newEngine(withRecorder(app)); err == nil {
+				t.Errorf("the engine accepted %s; it must fail at startup with a clear error", name)
+			}
+		})
+	}
+}
