@@ -16,6 +16,7 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -34,6 +35,10 @@ type Options struct {
 	Storage Storage
 	// Logger receives errors and panics. Defaults to slog.Default().
 	Logger *slog.Logger
+	// Public holds files served as they are, like Nuxt's public/ folder: a GET
+	// or HEAD request for a file there is answered with it, before routing.
+	// Folders aren't listed.
+	Public fs.FS
 }
 
 // Engine collects an app's pages, layouts, middleware, shared values and API
@@ -191,6 +196,9 @@ func (e *Engine) Build() (http.Handler, error) {
 		shared:   slices.Clone(e.shared),
 	}
 	var h http.Handler = s
+	if e.opts.Public != nil {
+		h = publicFiles(e.opts.Public, h)
+	}
 	if len(desc.Routes) > 0 {
 		mux := http.NewServeMux()
 		for _, r := range desc.Routes {
