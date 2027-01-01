@@ -122,3 +122,27 @@ func TestTemplateFunctions(t *testing.T) {
 		t.Errorf("functions: %s", got)
 	}
 }
+
+func TestHeadBlock(t *testing.T) {
+	fsys := fstest.MapFS{
+		"pages/index.html":     {Data: []byte(`{{define "head"}}<meta name="description" content="{{.Title}} page">{{end}}<h1>{{.Title}}</h1>`)},
+		"pages/plain.html":     {Data: []byte(`<h1>plain</h1>`)},
+		"pages/bad.html":       {Data: []byte(`{{define "head"}}{{.Nope}}{{end}}x`)},
+		"layouts/default.html": {Data: []byte(`<head>{{.Head}}</head><body>{{.Content}}</body>`)},
+	}
+	r, _ := tmpl.New(fsys, tmpl.Options{})
+	rec, err := render(t, r, contract.RenderedPage{View: "index", Layout: "default", Title: "Home"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rec.Body.String(); got != `<head><meta name="description" content="Home page"></head><body><h1>Home</h1></body>` {
+		t.Errorf("head block: %s", got)
+	}
+	rec, _ = render(t, r, contract.RenderedPage{View: "plain", Layout: "default"})
+	if got := rec.Body.String(); got != `<head></head><body><h1>plain</h1></body>` {
+		t.Errorf("a page without a head block: %s", got)
+	}
+	if _, err := render(t, r, contract.RenderedPage{View: "bad", Layout: "default"}); err == nil {
+		t.Error("a failing head block must fail the render")
+	}
+}
