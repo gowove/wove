@@ -1,0 +1,9 @@
+{{- with data "country"}}
+<h1>{{.Name}}</h1>
+<h2>Neighbours</h2>
+{{- end}}
+{{- if error "neighbours"}}
+<p>Neighbours couldn't be loaded.</p>
+{{- else}}
+<ul>{{range data "neighbours"}}<li><a href="/countries/{{.Code}}">{{.Name}}</a></li>{{end}}</ul>
+{{- end}}
