@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/gowove/wove/contract"
@@ -407,5 +408,39 @@ func TestLoaderErrorsReachTheView(t *testing.T) {
 	b, _ := json.Marshal(r.lastPage.Props.Loaders["n"])
 	if string(b) != `{"data":null,"error":{"status":500,"message":"Internal Server Error"}}` {
 		t.Errorf("result %s", b)
+	}
+}
+
+func TestPublicFiles(t *testing.T) {
+	r := &fakeRenderer{}
+	e := engine.New(engine.Options{Renderer: r, Logger: quiet(), Public: fstest.MapFS{
+		"styles.css":      {Data: []byte("body{}")},
+		"images/flag.svg": {Data: []byte("<svg/>")},
+	}})
+	r.desc = contract.Description{Name: "fake", Extension: ".fake"}
+	e.Page("/", contract.Page{View: "index"})
+	e.Page("/images", contract.Page{View: "images"})
+	h := build(t, e)
+	rec := serve(t, h, "GET", "/styles.css", "")
+	if rec.Code != 200 || rec.Body.String() != "body{}" || !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/css") {
+		t.Errorf("a public file: %d %q %q", rec.Code, rec.Body, rec.Header().Get("Content-Type"))
+	}
+	if rec := serve(t, h, "HEAD", "/images/flag.svg", ""); rec.Code != 200 {
+		t.Errorf("HEAD of a public file: %d", rec.Code)
+	}
+	if got := serve(t, h, "GET", "/", "").Body.String(); got != "page:index" {
+		t.Errorf("the home page isn't a public file: %q", got)
+	}
+	if got := serve(t, h, "GET", "/images", "").Body.String(); got != "page:images" {
+		t.Errorf("a public folder is never listed; the route answers: %q", got)
+	}
+	if rec := serve(t, h, "POST", "/styles.css", ""); rec.Code != 404 {
+		t.Errorf("POST to a public file goes to routing: %d", rec.Code)
+	}
+	if rec := serve(t, h, "GET", "/missing.css", ""); rec.Code != 404 {
+		t.Errorf("a missing file goes to routing: %d", rec.Code)
+	}
+	if rec := serve(t, h, "GET", "/../etc/passwd", ""); rec.Code != 404 {
+		t.Errorf("paths outside the folder: %d", rec.Code)
 	}
 }
