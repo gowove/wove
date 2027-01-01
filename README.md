@@ -6,6 +6,28 @@ A Go web framework that works like Nuxt: strong conventions, full stack, type-sa
 
 Wove is designed in [`gowove/framework-design`](https://github.com/gowove/framework-design). Every decision goes through an RFC there ([decision 0047](https://github.com/gowove/framework-design/blob/main/decisions/0047-decisions-for-code-repositories.md)).
 
+## Layout
+
+| Package | What it is | May depend on |
+|---|---|---|
+| `contract` | What a page is, what a renderer must do, and their conformance suites | the standard library |
+| `engine` | The server: routing, loaders, middleware, shared values, storage, API routes | `contract` |
+| `adapter/tmpl` | The Go templates adapter, with no JavaScript | `contract` |
+
+A test in `internal/depcheck` enforces these rules.
+
+## Development
+
+Go 1.25 or later; the module pins its toolchain, so `go` downloads the right version.
+
+```sh
+go test -race ./...     # tests, with the race detector
+scripts/coverage.sh     # coverage per layer: 90% for contract and engine, 80% for adapters
+scripts/fuzz.sh         # every fuzz target, briefly (FUZZTIME=15s)
+```
+
+CI also runs `gofmt`, `go vet`, staticcheck and govulncheck, with read-only modules.
+
 ## License
 
 [MIT](LICENSE)
