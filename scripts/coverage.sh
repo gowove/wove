@@ -37,5 +37,5 @@ check() {
 check contract 90 contract
 check engine 90 engine
 check adapter 80 adapters
-check 'framework|cmd' 80 framework
+check 'framework|cmd|wovetest' 80 framework
 exit "$status"
