@@ -1,20 +1,29 @@
 // Command wove is Wove's command-line tool.
 //
-// It has one command so far: `wove prepare`, which regenerates the code that
-// isn't committed, internal/wovegen and .wove/types (decision 0043), so that
-// go build, go test and editors work after a fresh clone. `wove dev` and
-// `wove build` follow.
+// Its commands:
+//
+//   - `wove prepare` regenerates the code that isn't committed,
+//     internal/wovegen and .wove/types (decision 0043), so that go build, go
+//     test and editors work after a fresh clone;
+//   - `wove dev` serves the app on one port and rebuilds it on every change,
+//     reloading the browser.
+//
+// `wove build` follows.
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
+	"os/signal"
 	"path/filepath"
 
 	"github.com/gowove/wove/framework/codegen"
+	"github.com/gowove/wove/framework/dev"
 )
 
 func main() {
@@ -25,6 +34,7 @@ const usage = `Usage: wove <command> [flags]
 
 Commands:
   prepare   regenerate internal/wovegen and .wove/types
+  dev       serve the app, rebuilding and reloading on every change
 
 Run "wove <command> -h" for a command's flags.
 `
@@ -37,6 +47,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "prepare":
 		return prepare(args[1:], stdout, stderr)
+	case "dev":
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer stop()
+		return devCommand(ctx, args[1:], stdout, stderr)
 	case "help", "-h", "-help", "--help":
 		fmt.Fprint(stdout, usage)
 		return 0
@@ -84,4 +98,31 @@ func moduleRoot(dir string) (string, error) {
 		}
 		dir = parent
 	}
+}
+
+func devCommand(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("dev", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	ext := flags.String("ext", ".html", "the view files' extension, which the adapter decides")
+	dir := flags.String("C", ".", "run in this folder, or the nearest one above it with a go.mod")
+	addr := flags.String("addr", "localhost:3000", "where to serve the app")
+	if err := flags.Parse(args); err != nil {
+		return 2
+	}
+	root, err := moduleRoot(*dir)
+	if err != nil {
+		fmt.Fprintf(stderr, "wove dev: %v\n", err)
+		return 1
+	}
+	l, err := net.Listen("tcp", *addr)
+	if err != nil {
+		fmt.Fprintf(stderr, "wove dev: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "wove dev: serving on http://%s\n", l.Addr())
+	if err := dev.Run(ctx, dev.Config{Root: root, ViewExt: *ext, Listener: l, Log: stdout}); err != nil {
+		fmt.Fprintf(stderr, "wove dev: %v\n", err)
+		return 1
+	}
+	return 0
 }
