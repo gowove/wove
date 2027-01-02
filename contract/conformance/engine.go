@@ -38,6 +38,9 @@ type App struct {
 	// Dependencies are the values the app provides for LoadWith loaders, each
 	// keyed by its own type (decision 0054).
 	Dependencies []any
+	// APIRoutes are the app's API route declarations by their full pattern,
+	// such as "/api/countries/[code]" (decision 0056).
+	APIRoutes map[string]contract.APIRoute
 }
 
 // PageRoute is one page and its route pattern.
@@ -215,6 +218,7 @@ func Engine(t *testing.T, newEngine NewEngine) {
 		{"LoadersShareRequestsWithOnce", testOnce},
 		{"LoadersReceiveDependencies", testDependencies},
 		{"PartialReruns", testPartialReruns},
+		{"APIRoutes", testAPIRoutes},
 		{"DeferredLoaders", testDeferred},
 		{"StartupChecks", testStartupChecks},
 	}
@@ -993,5 +997,69 @@ func testDeferred(t *testing.T, h harness) {
 	res = do(t, handler, "/stop")
 	if res.status != 200 || res.page.Props.Loaders["d"].Error == nil {
 		t.Errorf("status %d: a deferred loader can only return data or an error; its redirect counts as an error", res.status)
+	}
+}
+
+type greetIn struct {
+	Name  string `path:"name"`
+	Shout bool   `query:"shout"`
+}
+
+type greetOut struct {
+	Message string `json:"message"`
+}
+
+func testAPIRoutes(t *testing.T, h harness) {
+	greet := func(_ context.Context, s Services, in greetIn) (greetOut, error) {
+		if in.Name == "nobody" {
+			return greetOut{}, contract.ErrorPage(http.StatusNotFound, "No such person")
+		}
+		m := s.Greeting + ", " + in.Name
+		if in.Shout {
+			m = strings.ToUpper(m)
+		}
+		return greetOut{Message: m}, nil
+	}
+	app := withRecorder(App{
+		Dependencies: []any{Services{Greeting: "Hej"}},
+		APIRoutes: map[string]contract.APIRoute{
+			"/api/greet/[name]": contract.APIWith[Services, greetIn, greetOut]{Method: http.MethodGet, Func: greet},
+			"/api/boom": contract.API[struct{}, int]{Method: http.MethodGet, Func: func(context.Context, struct{}) (int, error) {
+				return 0, errPlain
+			}},
+			"/api/file": contract.Handler{Method: http.MethodGet, Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				io.WriteString(w, "plain")
+			})},
+		},
+	})
+	handler, err := h.newEngine(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out greetOut
+	res := do(t, handler, "/api/greet/Wove?shout=true")
+	if err := json.Unmarshal([]byte(res.body), &out); err != nil || res.status != 200 || out.Message != "HEJ, WOVE" {
+		t.Errorf("status %d, %q: a typed route gets its input from the path and query, and answers its output as JSON", res.status, res.body)
+	}
+	if res := do(t, handler, "/api/greet/nobody"); res.status != 404 || !strings.Contains(res.body, "No such person") {
+		t.Errorf("status %d, %q: an error page from a route is a JSON error with its status", res.status, res.body)
+	}
+	if res := do(t, handler, "/api/greet/Wove?shout=maybe"); res.status != 400 {
+		t.Errorf("status %d: input that can't be decoded is a 400", res.status)
+	}
+	if res := do(t, handler, "/api/boom"); res.status != 500 || strings.Contains(res.body, errPlain.Error()) {
+		t.Errorf("status %d, %q: a failing route is a 500 without internal text", res.status, res.body)
+	}
+	if res := do(t, handler, "/api/file"); res.body != "plain" {
+		t.Errorf("%q: a contract.Handler serves the request itself", res.body)
+	}
+	app.Dependencies = nil
+	if _, err := h.newEngine(app); err == nil {
+		t.Error("an APIWith route whose dependency isn't provided must fail at startup")
+	}
+	if _, err := h.newEngine(withRecorder(App{APIRoutes: map[string]contract.APIRoute{
+		"/api/x": contract.Handler{Method: "", Handler: http.NotFoundHandler()},
+	}})); err == nil {
+		t.Error("an API route without a method must fail at startup")
 	}
 }

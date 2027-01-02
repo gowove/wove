@@ -32,6 +32,9 @@ func newEngine(app conformance.App) (http.Handler, error) {
 	for _, d := range app.Dependencies {
 		e.ProvideValue(d)
 	}
+	for pattern, r := range app.APIRoutes {
+		e.APIRoute(pattern, r)
+	}
 	return e.Build()
 }
 

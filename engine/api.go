@@ -23,16 +23,48 @@ import (
 // In phase 1 this is done by reflection; from phase 2 the code generator writes
 // it, along with the TypeScript types.
 func API[In, Out any](e *Engine, method, pattern string, fn func(ctx context.Context, in In) (Out, error)) {
-	e.Handle(method, pattern, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var in In
+	e.APIRoute(pattern, contract.API[In, Out]{Method: method, Func: fn})
+}
+
+// APIRoute adds an API route declaration (decision 0056) at its full route
+// pattern, such as "/api/countries/[code]". The generated code calls it for
+// every declaration under server/api/, joining the folder and the
+// declaration's Path.
+func (e *Engine) APIRoute(pattern string, route contract.APIRoute) {
+	method := route.RouteMethod()
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions:
+	default:
+		e.depErrs = append(e.depErrs, fmt.Errorf("API route %s: the method %q isn't one of GET, HEAD, POST, PUT, PATCH, DELETE or OPTIONS", pattern, method))
+		return
+	}
+	if n, ok := route.(contract.NeedsDependency); ok {
+		e.apiNeeds = append(e.apiNeeds, apiNeed{pattern: pattern, method: method, t: n.DependencyType()})
+	}
+	switch r := route.(type) {
+	case contract.Handler:
+		e.Handle(method, pattern, r.Handler)
+	case contract.TypedAPIRoute:
+		e.Handle(method, pattern, e.typedHandler(pattern, r))
+	default:
+		e.depErrs = append(e.depErrs, fmt.Errorf("API route %s %s: %T is neither a typed route nor a contract.Handler", method, pattern, route))
+	}
+}
+
+func (e *Engine) typedHandler(pattern string, route contract.TypedAPIRoute) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Body != nil {
 			r.Body = http.MaxBytesReader(w, r.Body, MaxBodyBytes)
 		}
-		if err := decodeInput(r, &in, e.opts.Dev); err != nil {
-			writeJSONError(w, http.StatusBadRequest, err.Error())
+		var inputErr error
+		out, err := route.Call(r.Context(), func(in any) error {
+			inputErr = decodeInput(r, in, e.opts.Dev)
+			return inputErr
+		})
+		if inputErr != nil {
+			writeJSONError(w, http.StatusBadRequest, inputErr.Error())
 			return
 		}
-		out, err := fn(r.Context(), in)
 		if err != nil {
 			status, message := apiError(err, e.opts.Dev)
 			if status >= 500 {
@@ -42,21 +74,13 @@ func API[In, Out any](e *Engine, method, pattern string, fn func(ctx context.Con
 			return
 		}
 		writeJSON(w, http.StatusOK, out)
-	}))
+	})
 }
 
 // APIWith adds a typed API route whose function also receives a dependency of
 // type D, provided with Provide (decision 0054). Building fails if none is.
 func APIWith[D, In, Out any](e *Engine, method, pattern string, fn func(ctx context.Context, deps D, in In) (Out, error)) {
-	e.apiNeeds = append(e.apiNeeds, apiNeed{pattern: pattern, method: method, t: reflect.TypeFor[D]()})
-	API(e, method, pattern, func(ctx context.Context, in In) (Out, error) {
-		deps, err := contract.Dependency[D](ctx)
-		if err != nil {
-			var zero Out
-			return zero, err
-		}
-		return fn(ctx, deps, in)
-	})
+	e.APIRoute(pattern, contract.APIWith[D, In, Out]{Method: method, Func: fn})
 }
 
 type apiNeed struct {
