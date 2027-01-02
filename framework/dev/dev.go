@@ -80,6 +80,7 @@ func Run(ctx context.Context, cfg Config) error {
 type devServer struct {
 	cfg    Config
 	binary string
+	gen    codegen.Generator
 
 	mu       sync.Mutex
 	proxy    *httputil.ReverseProxy // nil while building or after a failed build
@@ -166,7 +167,7 @@ func (d *devServer) notify() {
 // watch rebuilds the app at the start and after every change.
 func (d *devServer) watch(ctx context.Context) {
 	last := d.snapshot()
-	d.rebuild(ctx)
+	d.rebuild(ctx, false)
 	ticker := time.NewTicker(d.cfg.Interval)
 	defer ticker.Stop()
 	for {
@@ -176,19 +177,36 @@ func (d *devServer) watch(ctx context.Context) {
 		case <-ticker.C:
 		}
 		now := d.snapshot()
-		if now == last {
+		viewsOnly, changed := true, false
+		for p, v := range now {
+			if last[p] != v {
+				changed, viewsOnly = true, viewsOnly && d.isView(p)
+			}
+		}
+		for p := range last {
+			if _, ok := now[p]; !ok {
+				changed, viewsOnly = true, viewsOnly && d.isView(p)
+			}
+		}
+		if !changed {
 			continue
 		}
 		last = now
 		d.logf("a file changed; rebuilding")
-		d.rebuild(ctx)
+		d.rebuild(ctx, viewsOnly)
 	}
 }
 
-// snapshot fingerprints the files that can change the app: every file under
-// the root except generated code, build output and dependencies.
-func (d *devServer) snapshot() string {
-	var b strings.Builder
+// isView says whether p, relative to the root, is a view file.
+func (d *devServer) isView(p string) bool {
+	return strings.HasPrefix(p, "app/") && strings.HasSuffix(p, d.cfg.ViewExt)
+}
+
+// snapshot fingerprints the files that can change the app, by their path
+// relative to the root: every file except generated code, build output and
+// dependencies.
+func (d *devServer) snapshot() map[string]string {
+	files := map[string]string{}
 	_ = filepath.WalkDir(d.cfg.Root, func(p string, e fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
@@ -203,20 +221,21 @@ func (d *devServer) snapshot() string {
 			return nil
 		}
 		if info, err := e.Info(); err == nil {
-			fmt.Fprintf(&b, "%s %d %d\n", rel, info.Size(), info.ModTime().UnixNano())
+			files[rel] = fmt.Sprintf("%d %d", info.Size(), info.ModTime().UnixNano())
 		}
 		return nil
 	})
-	return b.String()
+	return files
 }
 
 // rebuild regenerates the code, builds the app and restarts it. If anything
-// fails, the old app is stopped and the error is shown instead.
-func (d *devServer) rebuild(ctx context.Context) {
+// fails, the old app is stopped and the error is shown instead. When only
+// view files changed, the code generator skips type-checking (decision 0055).
+func (d *devServer) rebuild(ctx context.Context, viewsOnly bool) {
 	defer d.readyOne.Do(func() { close(d.ready) })
 	defer d.notify()
 	start := time.Now()
-	err := d.build(ctx)
+	err := d.build(ctx, viewsOnly)
 	d.stop()
 	if err == nil {
 		err = d.start(ctx)
@@ -232,8 +251,14 @@ func (d *devServer) rebuild(ctx context.Context) {
 	d.logf("ready in %s", time.Since(start).Round(time.Millisecond))
 }
 
-func (d *devServer) build(ctx context.Context) error {
-	files, err := codegen.Generate(codegen.Config{Root: d.cfg.Root, ViewExt: d.cfg.ViewExt})
+func (d *devServer) build(ctx context.Context, viewsOnly bool) error {
+	var files []codegen.File
+	var err error
+	if viewsOnly {
+		files, err = d.gen.Views()
+	} else {
+		files, err = d.gen.Generate(codegen.Config{Root: d.cfg.Root, ViewExt: d.cfg.ViewExt})
+	}
 	if err == nil {
 		err = codegen.Write(d.cfg.Root, files)
 	}
