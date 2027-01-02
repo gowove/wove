@@ -60,6 +60,8 @@ func Run(ctx context.Context, cfg Config) error {
 	if cfg.Log == nil {
 		cfg.Log = io.Discard
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	d := &devServer{cfg: cfg, binary: filepath.Join(cfg.Root, ".wove", "dev", "app"), ready: make(chan struct{})}
 	srv := &http.Server{Handler: d, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
@@ -68,8 +70,14 @@ func Run(ctx context.Context, cfg Config) error {
 		defer cancel()
 		_ = srv.Shutdown(shutdown)
 	}()
-	go d.watch(ctx)
+	watching := make(chan struct{})
+	go func() {
+		defer close(watching)
+		d.watch(ctx)
+	}()
 	err := srv.Serve(cfg.Listener)
+	cancel()
+	<-watching // a rebuild in progress ends with ctx
 	d.stop()
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil

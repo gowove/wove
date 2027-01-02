@@ -19,6 +19,7 @@ type server struct {
 	router   *router
 	shared   []contract.SharedValue
 	deps     contract.Dependencies
+	cop      *http.CrossOriginProtection
 }
 
 type paramsKey struct{}
@@ -42,12 +43,20 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.serveAPI(w, r, rt, params)
 		return
 	}
+	if r.Method == http.MethodPost && rt.page.actions != nil {
+		s.serveAction(w, r, rt, params)
+		return
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		w.Header().Set("Allow", "GET, HEAD")
+		allow := "GET, HEAD"
+		if rt.page.actions != nil {
+			allow += ", POST"
+		}
+		w.Header().Set("Allow", allow)
 		s.renderError(w, r, http.StatusMethodNotAllowed, http.StatusText(http.StatusMethodNotAllowed))
 		return
 	}
-	s.servePage(w, r, rt, params)
+	s.servePage(w, r, rt, params, nil)
 }
 
 func (s *server) serveAPI(w http.ResponseWriter, r *http.Request, rt *route, params map[string]string) {
@@ -98,8 +107,10 @@ func unescapeParams(params map[string]string) (map[string]string, bool) {
 }
 
 // servePage runs a page's request flow: route middleware, then the loaders
-// with the stop ranking, then shared values, then the adapter.
-func (s *server) servePage(w http.ResponseWriter, r *http.Request, rt *route, params map[string]string) {
+// with the stop ranking, then shared values, then the adapter. After an
+// action returned Invalid, act is its result: middleware has already run,
+// and the page is rendered with status 422.
+func (s *server) servePage(w http.ResponseWriter, r *http.Request, rt *route, params map[string]string, act *actionRender) {
 	page := rt.page
 	if params == nil {
 		params = map[string]string{}
@@ -109,12 +120,16 @@ func (s *server) servePage(w http.ResponseWriter, r *http.Request, rt *route, pa
 	// A partial rerun (decision 0014) asks for named loaders with a header,
 	// if the adapter supports it; otherwise the whole page is loaded again.
 	header, rerun := r.Header[http.CanonicalHeaderKey(contract.RerunHeader)]
-	rerun = rerun && s.desc.Features.PartialReruns
+	rerun = rerun && s.desc.Features.PartialReruns && act == nil
 	if s.desc.Features.PartialReruns {
 		w.Header().Add("Vary", contract.RerunHeader)
 	}
 
-	for _, m := range page.middleware {
+	middleware := page.middleware
+	if act != nil {
+		ctx, middleware = act.ctx, nil
+	}
+	for _, m := range middleware {
 		next, panicMsg, err := runMiddleware(ctx, m, r)
 		if panicMsg != "" {
 			s.opts.Logger.Error("panic in route middleware", "route", rt.pattern, "panic", panicMsg)
@@ -152,6 +167,9 @@ func (s *server) servePage(w http.ResponseWriter, r *http.Request, rt *route, pa
 	// on the context, for loaders sharing calls with contract.Once (decision 0052).
 	ctx = contract.WithRequestScope(ctx)
 	in := contract.Input{Params: params, Query: r.URL.Query()}
+	if act != nil {
+		in.Query = act.query
+	}
 	stop, outcomes := runLoaders(ctx, jobs, in)
 	if stop != nil {
 		if stop.panicked {
@@ -200,7 +218,7 @@ func (s *server) servePage(w http.ResponseWriter, r *http.Request, rt *route, pa
 	}
 
 	tw := &trackingWriter{ResponseWriter: w}
-	panicMsg, err := s.render(tw, r, rt.pattern, page, props, deferred)
+	panicMsg, err := s.render(tw, r, rt.pattern, page, props, deferred, act)
 	switch {
 	case panicMsg != "":
 		s.opts.Logger.Error("panic while rendering a page", "route", rt.pattern, "panic", panicMsg)
@@ -217,7 +235,7 @@ func (s *server) servePage(w http.ResponseWriter, r *http.Request, rt *route, pa
 
 // render computes the title and has the adapter render the page, turning a
 // panic in either into a message.
-func (s *server) render(w http.ResponseWriter, r *http.Request, pattern string, page *builtPage, props contract.Props, deferred []string) (panicMsg string, err error) {
+func (s *server) render(w http.ResponseWriter, r *http.Request, pattern string, page *builtPage, props contract.Props, deferred []string, act *actionRender) (panicMsg string, err error) {
 	defer func() {
 		if v := recover(); v != nil {
 			panicMsg = fmt.Sprintf("%v\n%s", v, debug.Stack())
@@ -227,14 +245,18 @@ func (s *server) render(w http.ResponseWriter, r *http.Request, pattern string, 
 	if page.page.Head.TitleFunc != nil {
 		title = page.page.Head.TitleFunc(props)
 	}
-	return "", s.renderer.RenderPage(w, r, contract.RenderedPage{
+	rendered := contract.RenderedPage{
 		Route:    pattern,
 		View:     page.view,
 		Layout:   page.layoutView,
 		Title:    title,
 		Props:    props,
 		Deferred: deferred,
-	})
+	}
+	if act != nil {
+		rendered.Status, rendered.Action = http.StatusUnprocessableEntity, act.result
+	}
+	return "", s.renderer.RenderPage(w, r, rendered)
 }
 
 func runMiddleware(ctx context.Context, m contract.Middleware, r *http.Request) (next context.Context, panicMsg string, err error) {

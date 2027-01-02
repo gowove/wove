@@ -25,11 +25,20 @@ func (minimal) Describe() contract.Description {
 }
 
 func (minimal) RenderPage(w http.ResponseWriter, _ *http.Request, p contract.RenderedPage) error {
-	props, err := json.Marshal(p.Props)
+	var props []byte
+	var err error
+	if p.View == "action" {
+		props, err = json.Marshal(p.Action)
+	} else {
+		props, err = json.Marshal(p.Props)
+	}
 	if err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if p.Status != 0 {
+		w.WriteHeader(p.Status)
+	}
 	layout := ""
 	if p.Layout != "" {
 		layout = `<div id="layout"></div>`
@@ -60,9 +69,10 @@ func extract(body []byte) (json.RawMessage, string, bool, error) {
 
 func TestRendererSuiteAcceptsAMinimalAdapter(t *testing.T) {
 	conformance.Renderer(t, conformance.RendererHarness{
-		New:       func(*testing.T) contract.Renderer { return minimal{} },
-		PropsView: "props",
-		Layout:    "default",
-		Extract:   extract,
+		New:        func(*testing.T) contract.Renderer { return minimal{} },
+		PropsView:  "props",
+		ActionView: "action",
+		Layout:     "default",
+		Extract:    extract,
 	})
 }

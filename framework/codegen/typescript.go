@@ -218,6 +218,36 @@ func (g *tsTypes) input(t types.Type, method, where string) string {
 	return render(parts, "")
 }
 
+// form is the TypeScript for an action's form fields, named as the engine
+// reads them: by `form` tag, else `json` tag, else the Go name. Fields from
+// the path or query string aren't part of the form.
+func (g *tsTypes) form(t types.Type, where string) []tsField {
+	st, ok := types.Unalias(t).Underlying().(*types.Struct)
+	if !ok {
+		return nil
+	}
+	var out []tsField
+	for i := range st.NumFields() {
+		f := st.Field(i)
+		tag := reflect.StructTag(st.Tag(i))
+		if !f.Exported() || tag.Get("path") != "" || tag.Get("query") != "" {
+			continue
+		}
+		name := tag.Get("form")
+		if name == "" {
+			name, _, _ = strings.Cut(tag.Get("json"), ",")
+		}
+		if name == "-" {
+			continue
+		}
+		if name == "" {
+			name = f.Name()
+		}
+		out = append(out, tsField{name: name, typ: g.expr(f.Type(), where+"."+f.Name())})
+	}
+	return out
+}
+
 // render writes fields as a TypeScript object type.
 func render(fields []tsField, indent string) string {
 	if len(fields) == 0 {
@@ -237,7 +267,7 @@ func render(fields []tsField, indent string) string {
 }
 
 // reserved are the names the generated file defines itself.
-var reserved = map[string]bool{"LoaderError": true, "Result": true, "PageLoaders": true, "LayoutLoaders": true, "APIRoutes": true, "PublicConfig": true}
+var reserved = map[string]bool{"LoaderError": true, "Result": true, "PageLoaders": true, "LayoutLoaders": true, "APIRoutes": true, "PublicConfig": true, "PageActions": true}
 
 var nonIdent = regexp.MustCompile(`[^A-Za-z0-9_]+`)
 

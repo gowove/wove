@@ -222,6 +222,18 @@ func TestErrors(t *testing.T) {
 		{"Go error", map[string]string{
 			"app/pages/p.go": "package p\n\nvar x int = \"text\"\n",
 		}, "cannot use"},
+		{"action not a literal", map[string]string{
+			"app/pages/index.html": "",
+			"app/pages/p.go":       "package p\n\nimport \"github.com/gowove/wove/contract\"\n\nvar acts = []contract.Action{}\n\nvar Home = contract.Page{View: \"index\", Actions: acts}\n",
+		}, "Home: Actions must be a []contract.Action{...} literal"},
+		{"action of another type", map[string]string{
+			"app/pages/index.html": "",
+			"app/pages/p.go":       "package p\n\nimport \"github.com/gowove/wove/contract\"\n\nvar a contract.Action\n\nvar Home = contract.Page{View: \"index\", Actions: []contract.Action{a}}\n",
+		}, "Home: action 1 must be a contract.Act or contract.ActWith literal"},
+		{"action name computed", map[string]string{
+			"app/pages/index.html": "",
+			"app/pages/p.go":       "package p\n\nimport \"github.com/gowove/wove/contract\"\n\nvar n = \"x\"\n\nvar Home = contract.Page{View: \"index\", Actions: []contract.Action{contract.Act[struct{}]{Name: n}}}\n",
+		}, "Home: action 1: Name must be a string constant"},
 		{"config without Config", map[string]string{
 			"config/config.go": "package config\n\ntype Settings struct{}\n",
 		}, "must declare type Config struct"},

@@ -92,6 +92,11 @@ type View struct {
 	Content template.HTML
 	// Head is the page's {{define "head"}} block, rendered, for layouts.
 	Head template.HTML
+	// Action is the action's result when the page is rendered again after a
+	// form action returned invalid fields (decision 0024), else nil. Use
+	// {{with .Action}}{{index .Errors "email"}}{{end}} to show an error, and
+	// .Action.Values to fill the form in again.
+	Action *contract.ActionResult
 }
 
 // ErrorView is what the error template receives.
@@ -178,7 +183,7 @@ func (r *Renderer) executeWithHead(name string, props contract.Props, data any) 
 // RenderPage implements contract.Renderer. The page is rendered into a buffer
 // first, so a template error is returned before anything is written.
 func (r *Renderer) RenderPage(w http.ResponseWriter, _ *http.Request, page contract.RenderedPage) error {
-	view := View{Title: page.Title, Props: page.Props}
+	view := View{Title: page.Title, Props: page.Props, Action: page.Action}
 	body, head, err := r.executeWithHead("pages/"+page.View+Extension, page.Props, view)
 	if err != nil {
 		return err
@@ -192,6 +197,9 @@ func (r *Renderer) RenderPage(w http.ResponseWriter, _ *http.Request, page contr
 		}
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if page.Status != 0 {
+		w.WriteHeader(page.Status)
+	}
 	_, err = w.Write(body)
 	return err
 }

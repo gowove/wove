@@ -22,6 +22,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"reflect"
 	"strconv"
 	"strings"
@@ -93,6 +94,9 @@ type Page struct {
 	Props contract.Props
 	// Deferred names the loaders left for the browser to fetch.
 	Deferred []string
+	// Action is the action's result when a form action returned invalid
+	// fields and the page was rendered again with status 422.
+	Action *contract.ActionResult
 	// Error is the error page's message, if the adapter rendered one.
 	Error string
 	// Location is where a redirect points.
@@ -120,7 +124,7 @@ func (a *App) Page(r *http.Request) *Page {
 		if ok {
 			p.Rendered = true
 			p.View, p.Layout, p.Title = rendered.View, rendered.Layout, rendered.Title
-			p.Props, p.Deferred = rendered.Props, rendered.Deferred
+			p.Props, p.Deferred, p.Action = rendered.Props, rendered.Deferred, rendered.Action
 		}
 	}
 	if res.Header.Get(errorHeader) != "" {
@@ -128,6 +132,24 @@ func (a *App) Page(r *http.Request) *Page {
 		p.Error = string(b)
 	}
 	return p
+}
+
+// Post sends a form to a page's action, as a browser on the same site does
+// (decision 0024). An empty name is for a page's only, unnamed action. A
+// successful action answers with a redirect: see Page.Location.
+func (a *App) Post(path, action string, form url.Values) *Page {
+	a.t.Helper()
+	if action != "" {
+		sep := "?"
+		if strings.Contains(path, "?") {
+			sep = "&"
+		}
+		path += sep + contract.ActionParam + "=" + url.QueryEscape(action)
+	}
+	r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(form.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r.Header.Set("Sec-Fetch-Site", "same-origin")
+	return a.Page(r)
 }
 
 // Do sends any request to the app and returns the response.
@@ -247,7 +269,11 @@ func (r *recorder) RenderPage(w http.ResponseWriter, _ *http.Request, page contr
 	r.pages[id] = page
 	r.mu.Unlock()
 	w.Header().Set(recordHeader, id)
-	w.WriteHeader(http.StatusOK)
+	status := page.Status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	w.WriteHeader(status)
 	return nil
 }
 

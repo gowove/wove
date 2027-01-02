@@ -24,6 +24,8 @@ type Page struct {
 	// Loaders run in parallel. Their order is the "declared order" used when
 	// ranking stops (decision 0021).
 	Loaders []Loader
+	// Actions are the page's named form actions (decision 0024).
+	Actions []Action
 	// Head holds the page's title (phase 1); meta tags come in phase 2.
 	Head Head
 }

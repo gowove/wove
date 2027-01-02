@@ -22,6 +22,9 @@ type RendererHarness struct {
 	PropsView string
 	// Layout is a layout the adapter can render around PropsView.
 	Layout string
+	// ActionView is a view that writes the action's result where PropsView
+	// writes the props, so Extract reads it back (decision 0024).
+	ActionView string
 	// Extract reads what PropsView wrote from a response body: the props as
 	// JSON, the page's title as the adapter wrote it, and whether the layout
 	// was rendered around the page.
@@ -37,6 +40,23 @@ func Renderer(t *testing.T, h RendererHarness) {
 	t.Run("RendersErrorPagesWithStatus", func(t *testing.T) { testRenderErrorPage(t, h) })
 	t.Run("MountsDeclaredRoutes", func(t *testing.T) { testRoutes(t, h) })
 	t.Run("EscapesTitleAndMessages", func(t *testing.T) { testEscaping(t, h) })
+	t.Run("RendersActionResultWith422", func(t *testing.T) { testActionResult(t, h) })
+}
+
+func testActionResult(t *testing.T, h RendererHarness) {
+	result := &contract.ActionResult{Name: "note", Errors: contract.FieldErrors{"text": "Write something"}, Values: map[string]string{"text": "", "stars": "3"}}
+	rec := renderPage(t, h, contract.RenderedPage{Route: "/", View: h.ActionView, Props: sampleProps(), Status: http.StatusUnprocessableEntity, Action: result})
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Errorf("status %d: a page rendered again after an action must have the status it's given, 422", rec.Code)
+	}
+	got, _, _, err := h.Extract(rec.Body.Bytes())
+	if err != nil {
+		t.Fatalf("reading the action result back: %v\n%s", err, rec.Body.String())
+	}
+	want, _ := json.Marshal(result)
+	if !jsonEqual(t, got, want) {
+		t.Errorf("the action result changed on the way:\n got %s\nwant %s", got, want)
+	}
 }
 
 func testEscaping(t *testing.T, h RendererHarness) {

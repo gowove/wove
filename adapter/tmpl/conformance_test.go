@@ -27,8 +27,9 @@ func TestRendererContract(t *testing.T) {
 			}
 			return r
 		},
-		PropsView: "props",
-		Layout:    "default",
+		PropsView:  "props",
+		ActionView: "action",
+		Layout:     "default",
 		Extract: func(body []byte) (json.RawMessage, string, bool, error) {
 			props := propsRe.FindSubmatch(body)
 			if props == nil {

@@ -669,3 +669,25 @@ func TestAPIRouteChecks(t *testing.T) {
 		t.Errorf("an unknown method: %v", err)
 	}
 }
+
+func TestTrustedOrigins(t *testing.T) {
+	e := engine.New(engine.Options{Renderer: &fakeRenderer{desc: contract.Description{Name: "fake", Extension: ".fake"}}, Logger: quiet(), TrustedOrigins: []string{"https://admin.example.com"}})
+	e.Page("/", contract.Page{View: "index", Actions: []contract.Action{
+		contract.Act[struct{}]{Func: func(context.Context, struct{}, contract.Input) error { return nil }},
+	}})
+	h, err := e.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodPost, "/", nil)
+	r.Header.Set("Origin", "https://admin.example.com")
+	r.Header.Set("Sec-Fetch-Site", "cross-site")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, r)
+	if rec.Code != http.StatusSeeOther {
+		t.Errorf("status %d: a trusted origin may post", rec.Code)
+	}
+	if _, err := engine.New(engine.Options{Renderer: &fakeRenderer{desc: contract.Description{Name: "fake", Extension: ".fake"}}, Logger: quiet(), TrustedOrigins: []string{"not an origin"}}).Build(); err == nil {
+		t.Error("an invalid trusted origin must fail")
+	}
+}
