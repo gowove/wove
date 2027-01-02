@@ -6,9 +6,9 @@
 //     internal/wovegen and .wove/types (decision 0043), so that go build, go
 //     test and editors work after a fresh clone;
 //   - `wove dev` serves the app on one port and rebuilds it on every change,
-//     reloading the browser.
-//
-// `wove build` follows.
+//     reloading the browser;
+//   - `wove build` regenerates the code and builds the app as one binary, with
+//     the views packed in.
 package main
 
 import (
@@ -19,6 +19,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 
@@ -35,6 +36,7 @@ const usage = `Usage: wove <command> [flags]
 Commands:
   prepare   regenerate internal/wovegen and .wove/types
   dev       serve the app, rebuilding and reloading on every change
+  build     regenerate the code and build the app as one binary
 
 Run "wove <command> -h" for a command's flags.
 `
@@ -47,6 +49,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "prepare":
 		return prepare(args[1:], stdout, stderr)
+	case "build":
+		return build(args[1:], stdout, stderr)
 	case "dev":
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 		defer stop()
@@ -67,18 +71,60 @@ func prepare(args []string, stdout, stderr io.Writer) int {
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}
-	root, err := moduleRoot(*dir)
+	if _, ok := generate("prepare", *dir, *ext, stderr); !ok {
+		return 1
+	}
+	fmt.Fprintf(stdout, "wove prepare: wrote %s, %s and %s\n", codegen.GoFile, codegen.ViewsFile, codegen.TSFile)
+	return 0
+}
+
+// generate regenerates the code of the module at dir, or above it, and gives
+// the module's root.
+func generate(command, dir, ext string, stderr io.Writer) (string, bool) {
+	root, err := moduleRoot(dir)
 	if err == nil {
 		var files []codegen.File
-		if files, err = codegen.Generate(codegen.Config{Root: root, ViewExt: *ext}); err == nil {
+		if files, err = codegen.Generate(codegen.Config{Root: root, ViewExt: ext}); err == nil {
 			err = codegen.Write(root, files)
 		}
 	}
 	if err != nil {
-		fmt.Fprintf(stderr, "wove prepare:\n%v\n", err)
+		fmt.Fprintf(stderr, "wove %s:\n%v\n", command, err)
+		return "", false
+	}
+	return root, true
+}
+
+func build(args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("build", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	ext := flags.String("ext", ".html", "the view files' extension, which the adapter decides")
+	dir := flags.String("C", ".", "run in this folder, or the nearest one above it with a go.mod")
+	out := flags.String("o", "", "the binary's path; by default, the module folder's name in the current folder")
+	if err := flags.Parse(args); err != nil {
+		return 2
+	}
+	root, ok := generate("build", *dir, *ext, stderr)
+	if !ok {
 		return 1
 	}
-	fmt.Fprintf(stdout, "wove prepare: wrote %s, %s and %s\n", codegen.GoFile, codegen.ViewsFile, codegen.TSFile)
+	if *out == "" {
+		*out = filepath.Base(root)
+	}
+	target, err := filepath.Abs(*out)
+	if err != nil {
+		fmt.Fprintf(stderr, "wove build: %v\n", err)
+		return 1
+	}
+	// -trimpath keeps the build machine's paths out of the binary.
+	cmd := exec.Command("go", "build", "-trimpath", "-o", target, ".")
+	cmd.Dir = root
+	cmd.Stdout, cmd.Stderr = stderr, stderr
+	if err := cmd.Run(); err != nil {
+		fmt.Fprintf(stderr, "wove build: go build failed: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "wove build: wrote %s\n", target)
 	return 0
 }
 
