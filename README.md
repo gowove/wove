@@ -15,6 +15,7 @@ Wove is designed in [`gowove/framework-design`](https://github.com/gowove/framew
 | `adapter/tmpl` | The Go templates adapter, with no JavaScript | `contract` |
 | `framework/codegen` | The code generator: reads the app's folders and declarations, writes the registration code and TypeScript types | anything, including `golang.org/x/tools` |
 | `cmd/wove` | The CLI: `wove prepare` for now | anything |
+| `embedded` | A read-only file system in a Go map, which the generated code fills with the view files | the standard library |
 | `wovetest` | Helpers for apps' tests: build the app in memory, request pages, run loaders, call API routes, make partial reruns | `contract`, `engine` |
 
 A test in `internal/depcheck` enforces these rules.
