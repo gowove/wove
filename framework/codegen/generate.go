@@ -339,6 +339,28 @@ func writeTS(pages []view, layouts []string, pageDecls, layoutDecls map[string]d
 		d, ok := layoutDecls[l]
 		fmt.Fprintf(&b, "  %s: %s\n", tsKey(l), loaders(d, ok))
 	}
+	b.WriteString("}\n\n/** Each page's form actions, by route and name: the form's fields, and an error per field (decision 0024). */\nexport interface PageActions {\n")
+	for _, v := range pages {
+		d, ok := pageDecls[v.path]
+		if !ok || len(d.actions) == 0 {
+			continue
+		}
+		fmt.Fprintf(&b, "  %s: {\n", strconv.Quote(v.route))
+		for _, a := range d.actions {
+			where := d.where + ": action " + strconv.Quote(a.name)
+			fields := g.form(a.in, where)
+			names := make([]string, len(fields))
+			for i, f := range fields {
+				names[i] = strconv.Quote(f.name)
+			}
+			keys := "never"
+			if len(names) > 0 {
+				keys = strings.Join(names, " | ")
+			}
+			fmt.Fprintf(&b, "    %s: {\n      input: %s\n      errors: Partial<Record<%s, string>>\n    }\n", tsKey(a.name), render(fields, "      "), keys)
+		}
+		b.WriteString("  }\n")
+	}
 	b.WriteString("}\n\n/** Each typed API route's input and output, by method and route (decision 0056). */\nexport interface APIRoutes {\n")
 	for _, a := range apis {
 		if a.api.in == nil {

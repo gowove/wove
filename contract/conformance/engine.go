@@ -77,6 +77,9 @@ func (r *recorder) RenderPage(w http.ResponseWriter, _ *http.Request, page contr
 	r.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Conformance", "page")
+	if page.Status != 0 {
+		w.WriteHeader(page.Status)
+	}
 	return json.NewEncoder(w).Encode(page)
 }
 
@@ -97,6 +100,8 @@ type rendered struct {
 	Layout   string
 	Title    string
 	Deferred []string
+	Status   int
+	Action   *contract.ActionResult
 	Props    struct {
 		Loaders map[string]struct {
 			Data  any                   `json:"data"`
@@ -139,7 +144,25 @@ func do(t *testing.T, handler http.Handler, path string) response {
 
 func doWith(t *testing.T, handler http.Handler, path string, header http.Header) response {
 	t.Helper()
-	req := httptest.NewRequest(http.MethodGet, path, nil)
+	return send(t, handler, http.MethodGet, path, "", header)
+}
+
+// post sends a form to path, as a browser on the same site does.
+func post(t *testing.T, handler http.Handler, path, form string) response {
+	t.Helper()
+	return send(t, handler, http.MethodPost, path, form, http.Header{
+		"Content-Type":   {"application/x-www-form-urlencoded"},
+		"Sec-Fetch-Site": {"same-origin"},
+	})
+}
+
+func send(t *testing.T, handler http.Handler, method, path, body string, header http.Header) response {
+	t.Helper()
+	var reader io.Reader
+	if body != "" {
+		reader = strings.NewReader(body)
+	}
+	req := httptest.NewRequest(method, path, reader)
 	for k, v := range header {
 		req.Header[k] = v
 	}
@@ -219,6 +242,7 @@ func Engine(t *testing.T, newEngine NewEngine) {
 		{"LoadersReceiveDependencies", testDependencies},
 		{"PartialReruns", testPartialReruns},
 		{"APIRoutes", testAPIRoutes},
+		{"Actions", testActions},
 		{"DeferredLoaders", testDeferred},
 		{"StartupChecks", testStartupChecks},
 	}
@@ -1061,5 +1085,123 @@ func testAPIRoutes(t *testing.T, h harness) {
 		"/api/x": contract.Handler{Method: "", Handler: http.NotFoundHandler()},
 	}})); err == nil {
 		t.Error("an API route without a method must fail at startup")
+	}
+}
+
+type noteForm struct {
+	Code  string `path:"code"`
+	Text  string `form:"text" json:"text"`
+	Stars int    `form:"stars" json:"stars"`
+}
+
+func testActions(t *testing.T, h harness) {
+	var loads atomic.Int32
+	counter := contract.Load[int32]{Name: "loads", Func: func(context.Context, contract.Input) (int32, error) {
+		return loads.Add(1), nil
+	}}
+	note := contract.Act[noteForm]{Name: "note", Func: func(_ context.Context, in noteForm, page contract.Input) error {
+		if in.Text == "" {
+			return contract.Invalid(contract.FieldErrors{"text": "Write something"})
+		}
+		if in.Code != "swe" || page.Params["code"] != "swe" {
+			return fmt.Errorf("the path parameter didn't arrive: %q", in.Code)
+		}
+		return nil
+	}}
+	stop := func(name string, err error) contract.Action {
+		return contract.Act[struct{}]{Name: name, Func: func(context.Context, struct{}, contract.Input) error { return err }}
+	}
+	var middlewareRan atomic.Bool
+	app := withRecorder(App{
+		Dependencies: []any{Services{Greeting: "Hej"}},
+		Middleware: map[string]contract.Middleware{"check": func(ctx context.Context, r *http.Request) (context.Context, error) {
+			middlewareRan.Store(true)
+			if r.Header.Get("X-Deny") != "" {
+				return nil, contract.ErrorPage(http.StatusForbidden, "Denied")
+			}
+			return ctx, nil
+		}},
+		Pages: []PageRoute{
+			page("/countries/[code]", contract.Page{View: "[code]", Middleware: []string{"check"}, Loaders: []contract.Loader{counter}, Actions: []contract.Action{
+				note,
+				stop("away", contract.Redirect("/elsewhere", http.StatusFound)),
+				stop("missing", contract.ErrorPage(http.StatusNotFound, "No such note")),
+				stop("broken", errPlain),
+				contract.ActWith[Services, struct{}]{Name: "greet", Func: func(_ context.Context, s Services, _ struct{}, _ contract.Input) error {
+					return contract.Redirect("/"+s.Greeting, 0)
+				}},
+				contract.Act[struct{}]{Name: "panics", Func: func(context.Context, struct{}, contract.Input) error { panic("boom") }},
+			}}),
+			page("/single", contract.Page{View: "single", Actions: []contract.Action{stop("", nil)}}),
+			page("/plain", contract.Page{View: "plain"}),
+		},
+	})
+	handler, err := h.newEngine(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res := post(t, handler, "/countries/swe?action=note&tab=notes", "text=hi&stars=3")
+	if res.status != http.StatusSeeOther || res.location != "/countries/swe?tab=notes" || loads.Load() != 0 || !middlewareRan.Load() {
+		t.Errorf("status %d to %q, %d loads, middleware ran %v: a successful action redirects back with 303, without its name, after middleware and before any loader", res.status, res.location, loads.Load(), middlewareRan.Load())
+	}
+	if cc := res.header.Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("Cache-Control %q: action responses are never cached", cc)
+	}
+	res = post(t, handler, "/countries/swe?action=note", "text=&stars=3")
+	if res.status != http.StatusUnprocessableEntity || res.kind != "page" || res.page.Action == nil ||
+		res.page.Action.Name != "note" || res.page.Action.Errors["text"] != "Write something" || res.page.Action.Values["stars"] != "3" ||
+		res.page.Props.Loaders["loads"].Data != float64(1) {
+		t.Errorf("status %d, %+v: invalid input renders the page again with 422, its loaders run, and the view gets the action's result with the submitted values", res.status, res.page)
+	}
+	res = send(t, handler, http.MethodPost, "/countries/swe?action=note", `{"text":"hi","stars":4}`, http.Header{"Content-Type": {"application/json"}, "Sec-Fetch-Site": {"same-origin"}})
+	if res.status != http.StatusSeeOther {
+		t.Errorf("status %d, %q: a JSON form, as Inertia sends, works too", res.status, res.body)
+	}
+	for _, c := range []struct {
+		name, path, form string
+		status           int
+		location         string
+	}{
+		{"a redirect becomes 303", "/countries/swe?action=away", "", http.StatusSeeOther, "/elsewhere"},
+		{"an error page", "/countries/swe?action=missing", "", http.StatusNotFound, ""},
+		{"an ordinary error is a 500", "/countries/swe?action=broken", "", http.StatusInternalServerError, ""},
+		{"a dependency arrives", "/countries/swe?action=greet", "", http.StatusSeeOther, "/Hej"},
+		{"a panic is a 500", "/countries/swe?action=panics", "", http.StatusInternalServerError, ""},
+		{"an unknown action is a 400", "/countries/swe?action=nope", "", http.StatusBadRequest, ""},
+		{"input that can't be decoded is a 400", "/countries/swe?action=note", "text=hi&stars=many", http.StatusBadRequest, ""},
+		{"a page's only action needs no name", "/single", "", http.StatusSeeOther, "/single"},
+	} {
+		if res := post(t, handler, c.path, c.form); res.status != c.status || res.location != c.location {
+			t.Errorf("%s: status %d to %q, want %d to %q", c.name, res.status, res.location, c.status, c.location)
+		}
+	}
+	if res := post(t, handler, "/countries/swe?action=broken", ""); strings.Contains(res.body, errPlain.Error()) {
+		t.Errorf("%q: a failing action's internal text stays hidden in production", res.body)
+	}
+	res = send(t, handler, http.MethodPost, "/countries/swe?action=note", "text=hi", http.Header{"Content-Type": {"application/x-www-form-urlencoded"}, "X-Deny": {"1"}, "Sec-Fetch-Site": {"same-origin"}})
+	if res.status != http.StatusForbidden {
+		t.Errorf("status %d: route middleware can stop an action", res.status)
+	}
+	res = send(t, handler, http.MethodPost, "/countries/swe?action=note", "text=hi", http.Header{"Content-Type": {"application/x-www-form-urlencoded"}, "Sec-Fetch-Site": {"cross-site"}})
+	if res.status != http.StatusForbidden {
+		t.Errorf("status %d: cross-origin protection refuses a form from another site", res.status)
+	}
+	res = send(t, handler, http.MethodPost, "/countries/swe?action=note", "text=hi", http.Header{"Content-Type": {"application/x-www-form-urlencoded"}, "Origin": {"https://evil.example"}})
+	if res.status != http.StatusForbidden {
+		t.Errorf("status %d: cross-origin protection checks Origin when Sec-Fetch-Site is missing", res.status)
+	}
+	if res := post(t, handler, "/plain", ""); res.status != http.StatusMethodNotAllowed || res.header.Get("Allow") != "GET, HEAD" {
+		t.Errorf("status %d, Allow %q: a page without actions refuses POST", res.status, res.header.Get("Allow"))
+	}
+
+	for name, actions := range map[string][]contract.Action{
+		"two actions with one name":       {stop("a", nil), stop("a", nil)},
+		"an unnamed action among several": {stop("", nil), stop("b", nil)},
+		"an action's missing dependency":  {contract.ActWith[int, struct{}]{Name: "x", Func: func(context.Context, int, struct{}, contract.Input) error { return nil }}},
+	} {
+		if _, err := h.newEngine(withRecorder(App{Pages: []PageRoute{page("/", contract.Page{View: "index", Actions: actions})}})); err == nil {
+			t.Errorf("%s must fail at startup", name)
+		}
 	}
 }

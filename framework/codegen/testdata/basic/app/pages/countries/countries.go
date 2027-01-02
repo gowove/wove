@@ -24,6 +24,27 @@ var Country = contract.Page{
 		contract.Load[countries.Details]{Name: countryLoader, Required: true, Func: loadCountry},
 		&contract.Load[int]{Name: "visits", Deferred: true, Func: func(context.Context, contract.Input) (int, error) { return 1, nil }},
 	},
+	Actions: []contract.Action{
+		contract.Act[NoteForm]{Name: "note", Func: addNote},
+		contract.ActWith[services.Deps, struct{}]{Name: "forget", Func: func(context.Context, services.Deps, struct{}, contract.Input) error { return nil }},
+	},
+}
+
+// NoteForm is the note action's form.
+type NoteForm struct {
+	Code   string   `path:"code"`
+	Text   string   `form:"text"`
+	Stars  int      `json:"stars,omitempty"`
+	Tags   []string `form:"tags"`
+	Secret string   `form:"-"`
+	Public bool
+}
+
+func addNote(_ context.Context, in NoteForm, _ contract.Input) error {
+	if in.Text == "" {
+		return contract.Invalid(contract.FieldErrors{"text": "Write something"})
+	}
+	return nil
 }
 
 func loadAll(context.Context, services.Deps, contract.Input) ([]countries.Summary, error) {

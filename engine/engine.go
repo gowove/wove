@@ -40,6 +40,10 @@ type Options struct {
 	// or HEAD request for a file there is answered with it, before routing.
 	// Folders aren't listed.
 	Public fs.FS
+	// TrustedOrigins are other origins, such as "https://admin.example.com",
+	// whose pages may post to this app's page actions. Cross-origin
+	// protection refuses every other cross-origin post (decision 0024).
+	TrustedOrigins []string
 }
 
 // Engine collects an app's pages, layouts, middleware, shared values and API
@@ -161,6 +165,7 @@ type builtPage struct {
 	layoutView string
 	loaders    []job
 	middleware []contract.Middleware
+	actions    map[string]contract.Action // by name; nil without actions
 }
 
 // Build checks everything the contract forbids, such as duplicate shared-value
@@ -221,6 +226,12 @@ func (e *Engine) Build() (http.Handler, error) {
 		return nil, fmt.Errorf("engine: %w", errors.Join(errs...))
 	}
 
+	cop := http.NewCrossOriginProtection()
+	for _, o := range e.opts.TrustedOrigins {
+		if err := cop.AddTrustedOrigin(o); err != nil {
+			return nil, fmt.Errorf("engine: Options.TrustedOrigins: %w", err)
+		}
+	}
 	s := &server{
 		opts:     e.opts,
 		renderer: e.opts.Renderer,
@@ -228,6 +239,7 @@ func (e *Engine) Build() (http.Handler, error) {
 		router:   rt,
 		shared:   slices.Clone(e.shared),
 		deps:     e.deps,
+		cop:      cop,
 	}
 	var h http.Handler = s
 	if len(desc.Routes) > 0 {
@@ -333,6 +345,25 @@ func (e *Engine) buildPage(p pageEntry, desc contract.Description) (*builtPage, 
 	}
 	if err := add(1, page.Loaders, "page"); err != nil {
 		return nil, err
+	}
+
+	for _, a := range page.Actions {
+		name := a.ActionName()
+		switch {
+		case name == "" && len(page.Actions) > 1:
+			return nil, fmt.Errorf("%s: a page with several actions must name each of them", where)
+		case built.actions[name] != nil:
+			return nil, fmt.Errorf("%s: two actions are named %q", where, name)
+		}
+		if n, ok := a.(contract.NeedsDependency); ok {
+			if _, provided := e.deps[n.DependencyType()]; !provided {
+				return nil, fmt.Errorf("%s: the action %q needs a dependency of type %v; provide one with engine.Provide", where, name, n.DependencyType())
+			}
+		}
+		if built.actions == nil {
+			built.actions = map[string]contract.Action{}
+		}
+		built.actions[name] = a
 	}
 
 	for _, name := range page.Middleware {

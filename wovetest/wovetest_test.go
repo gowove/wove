@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 
 	"github.com/gowove/wove/contract"
@@ -147,5 +148,35 @@ func TestNewFailsForABrokenApp(t *testing.T) {
 	}()
 	if !ft.failed {
 		t.Error("New must fail the test when the app doesn't build")
+	}
+}
+
+type signUp struct {
+	Email string `form:"email"`
+}
+
+func TestPost(t *testing.T) {
+	app := wovetest.New(t, func(e *engine.Engine) {
+		e.Page("/join", contract.Page{View: "join", Actions: []contract.Action{
+			contract.Act[signUp]{Name: "signup", Func: func(_ context.Context, in signUp, _ contract.Input) error {
+				if in.Email == "" {
+					return contract.Invalid(contract.FieldErrors{"email": "Required"})
+				}
+				return contract.Redirect("/welcome", 0)
+			}},
+		}})
+		e.Page("/one", contract.Page{View: "one", Actions: []contract.Action{
+			contract.Act[struct{}]{Func: func(context.Context, struct{}, contract.Input) error { return nil }},
+		}})
+	})
+	if p := app.Post("/join?from=home", "signup", url.Values{"email": {"ada@example.com"}}); p.Status != http.StatusSeeOther || p.Location != "/welcome" {
+		t.Errorf("success: %d %q", p.Status, p.Location)
+	}
+	p := app.Post("/join", "signup", url.Values{})
+	if p.Status != http.StatusUnprocessableEntity || !p.Rendered || p.Action == nil || p.Action.Errors["email"] != "Required" {
+		t.Errorf("invalid: %+v", p)
+	}
+	if p := app.Post("/one", "", nil); p.Status != http.StatusSeeOther || p.Location != "/one" {
+		t.Errorf("an unnamed action: %d %q", p.Status, p.Location)
 	}
 }

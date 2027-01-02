@@ -35,6 +35,25 @@ export interface LayoutLoaders {
   plain: {}
 }
 
+/** Each page's form actions, by route and name: the form's fields, and an error per field (decision 0024). */
+export interface PageActions {
+  "/countries/[code]": {
+    note: {
+      input: {
+        text: string
+        stars: number
+        tags: string[] | null
+        Public: boolean
+      }
+      errors: Partial<Record<"text" | "stars" | "tags" | "Public", string>>
+    }
+    forget: {
+      input: {}
+      errors: Partial<Record<never, string>>
+    }
+  }
+}
+
 /** Each typed API route's input and output, by method and route (decision 0056). */
 export interface APIRoutes {
   "GET /api/countries": {

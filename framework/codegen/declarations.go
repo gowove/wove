@@ -41,6 +41,12 @@ func baseFor(k kind) string {
 	return "server/api"
 }
 
+// actionInfo is one page action (decision 0024).
+type actionInfo struct {
+	name string
+	in   types.Type
+}
+
 // apiInfo is what an API route declaration says (decision 0056).
 type apiInfo struct {
 	method, path string
@@ -61,6 +67,7 @@ type declaration struct {
 	name    string // the variable's name
 	view    string // relative to folder
 	loaders []loaderInfo
+	actions []actionInfo
 	api     apiInfo
 	where   string // file:line, relative to the app's root
 }
@@ -260,6 +267,12 @@ func (r *reader) variable(name *ast.Ident, value ast.Expr) {
 				return
 			}
 			d.loaders = loaders
+		case "Actions":
+			actions, ok := r.actions(name.Name, kv.Value)
+			if !ok {
+				return
+			}
+			d.actions = actions
 		}
 	}
 	if d.view == "" {
@@ -381,6 +394,51 @@ func (r *reader) loaders(decl string, e ast.Expr) ([]loaderInfo, bool) {
 		if info.name == "" {
 			r.fail(elt.Pos(), "%s: loader %d has no Name", decl, i+1)
 			return nil, false
+		}
+		out = append(out, info)
+	}
+	return out, true
+}
+
+// actions reads a page's Actions: each must be a contract.Act or
+// contract.ActWith literal with a constant Name (decision 0031).
+func (r *reader) actions(decl string, e ast.Expr) ([]actionInfo, bool) {
+	lit, ok := ast.Unparen(e).(*ast.CompositeLit)
+	if !ok {
+		r.fail(e.Pos(), "%s: Actions must be a []contract.Action{...} literal (decision 0031)", decl)
+		return nil, false
+	}
+	var out []actionInfo
+	for i, elt := range lit.Elts {
+		x := ast.Unparen(elt)
+		if u, ok := x.(*ast.UnaryExpr); ok && u.Op == token.AND {
+			x = u.X
+		}
+		l, ok := x.(*ast.CompositeLit)
+		var named *types.Named
+		if ok {
+			named, _ = types.Unalias(r.pkg.TypesInfo.TypeOf(l)).(*types.Named)
+		}
+		if named == nil || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != contractPath ||
+			(named.Obj().Name() != "Act" && named.Obj().Name() != "ActWith") {
+			r.fail(elt.Pos(), "%s: action %d must be a contract.Act or contract.ActWith literal (decision 0031)", decl, i+1)
+			return nil, false
+		}
+		info := actionInfo{in: named.TypeArgs().At(named.TypeArgs().Len() - 1)}
+		for _, f := range l.Elts {
+			kv, ok := f.(*ast.KeyValueExpr)
+			if !ok {
+				r.fail(f.Pos(), "%s: action %d: name each field, as in Name: \"create\"", decl, i+1)
+				return nil, false
+			}
+			if kv.Key.(*ast.Ident).Name == "Name" {
+				s, ok := r.stringConstant(kv.Value)
+				if !ok {
+					r.fail(kv.Value.Pos(), "%s: action %d: Name must be a string constant (decision 0031)", decl, i+1)
+					return nil, false
+				}
+				info.name = s
+			}
 		}
 		out = append(out, info)
 	}

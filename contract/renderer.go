@@ -35,6 +35,11 @@ type RenderedPage struct {
 	// fetches straight afterwards with a partial rerun (decision 0014). It's
 	// only set for adapters that declare DeferredLoaders.
 	Deferred []string
+	// Status is the response's status code: 0 means 200. It's 422 when the
+	// page is rendered again after an action returned Invalid.
+	Status int
+	// Action is the action's result after it returned Invalid, else nil.
+	Action *ActionResult
 }
 
 // RerunHeader is the request header that asks for a partial rerun: a GET to

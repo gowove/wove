@@ -135,6 +135,12 @@ func decodeInput(r *http.Request, in any, dev bool) error {
 			return errors.New("the request body isn't valid JSON, or has a value of the wrong type")
 		}
 	}
+	return decodeTags(r, v)
+}
+
+// decodeTags fills the fields of v tagged `path` and `query` from the route's
+// parameters and the query string.
+func decodeTags(r *http.Request, v reflect.Value) error {
 	if v.Kind() != reflect.Struct {
 		return nil
 	}
@@ -182,6 +188,18 @@ func setField(f reflect.Value, raw string) error {
 			return fmt.Errorf("%q isn't true or false", raw)
 		}
 		f.SetBool(b)
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		n, err := strconv.ParseUint(raw, 10, f.Type().Bits())
+		if err != nil {
+			return fmt.Errorf("%q isn't a positive whole number", raw)
+		}
+		f.SetUint(n)
+	case reflect.Float32, reflect.Float64:
+		n, err := strconv.ParseFloat(raw, f.Type().Bits())
+		if err != nil {
+			return fmt.Errorf("%q isn't a number", raw)
+		}
+		f.SetFloat(n)
 	default:
 		return errors.New("this parameter isn't supported")
 	}
