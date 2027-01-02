@@ -15,7 +15,10 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 module="$(go list -m)"
 pkgs="$(go list ./... | grep -vE '/contract/conformance$|/internal/depcheck$' | paste -sd, -)"
-go test -race -coverpkg="$pkgs" -coverprofile="$tmp/all.out" ./... > /dev/null
+if ! go test -race -coverpkg="$pkgs" -coverprofile="$tmp/all.out" ./... > "$tmp/test.log" 2>&1; then
+  cat "$tmp/test.log"
+  exit 1
+fi
 check() {
   local prefix="$1" minimum="$2" name="$3"
   { head -1 "$tmp/all.out"; grep -E "^$module/($prefix)[/.]" "$tmp/all.out" || true; } > "$tmp/$name.out"
