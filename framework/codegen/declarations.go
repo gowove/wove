@@ -11,6 +11,7 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"strings"
 
 	"golang.org/x/tools/go/packages"
 )
@@ -23,14 +24,27 @@ type kind string
 const (
 	pageKind   kind = "page"
 	layoutKind kind = "layout"
+	apiKind    kind = "API route"
 )
 
-// folderFor is the folder under app/ that holds a kind's views.
-func folderFor(k kind) string {
-	if k == pageKind {
-		return "pages"
+var kinds = []kind{pageKind, layoutKind, apiKind}
+
+// baseFor is the folder, relative to the app's root, that holds a kind's
+// declarations.
+func baseFor(k kind) string {
+	switch k {
+	case pageKind:
+		return "app/pages"
+	case layoutKind:
+		return "app/layouts"
 	}
-	return "layouts"
+	return "server/api"
+}
+
+// apiInfo is what an API route declaration says (decision 0056).
+type apiInfo struct {
+	method, path string
+	in, out      types.Type // nil for a contract.Handler
 }
 
 type loaderInfo struct {
@@ -47,6 +61,7 @@ type declaration struct {
 	name    string // the variable's name
 	view    string // relative to folder
 	loaders []loaderInfo
+	api     apiInfo
 	where   string // file:line, relative to the app's root
 }
 
@@ -56,9 +71,9 @@ func (d declaration) fullView() string { return path.Join(d.folder, d.view) }
 // and reads their declarations, without running them (decision 0031).
 func loadDeclarations(root string) ([]declaration, error) {
 	var patterns []string
-	for _, k := range []kind{pageKind, layoutKind} {
-		if _, err := os.Stat(filepath.Join(root, "app", folderFor(k))); err == nil {
-			patterns = append(patterns, "./app/"+folderFor(k)+"/...")
+	for _, k := range kinds {
+		if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(baseFor(k)))); err == nil {
+			patterns = append(patterns, "./"+baseFor(k)+"/...")
 		}
 	}
 	if len(patterns) == 0 {
@@ -107,8 +122,8 @@ func loadDeclarations(root string) ([]declaration, error) {
 
 // classify says which views folder dir is in, and where in it.
 func classify(root, dir string) (kind, string, bool) {
-	for _, k := range []kind{pageKind, layoutKind} {
-		rel, err := filepath.Rel(filepath.Join(root, "app", folderFor(k)), dir)
+	for _, k := range kinds {
+		rel, err := filepath.Rel(filepath.Join(root, filepath.FromSlash(baseFor(k))), dir)
 		if err == nil && rel != ".." && !filepath.IsAbs(rel) && (len(rel) < 3 || rel[:3] != ".."+string(filepath.Separator)) {
 			if rel == "." {
 				rel = ""
@@ -159,7 +174,7 @@ func (r *reader) file(f *ast.File) {
 	}
 }
 
-// contractKind says whether t is contract.Page or contract.Layout.
+// contractKind says whether t is a declaration type from the contract.
 func contractKind(t types.Type) (kind, bool) {
 	n, ok := types.Unalias(t).(*types.Named)
 	if !ok || n.Obj().Pkg() == nil || n.Obj().Pkg().Path() != contractPath {
@@ -170,6 +185,8 @@ func contractKind(t types.Type) (kind, bool) {
 		return pageKind, true
 	case "Layout":
 		return layoutKind, true
+	case "API", "APIWith", "Handler":
+		return apiKind, true
 	}
 	return "", false
 }
@@ -184,7 +201,7 @@ func (r *reader) variable(name *ast.Ident, value ast.Expr) {
 		return
 	}
 	if k != r.kind {
-		r.fail(name.Pos(), "%s is a %s declaration, but it's in app/%s", name.Name, k, folderFor(r.kind))
+		r.fail(name.Pos(), "%s is a%s %s declaration, but it's in %s", name.Name, article(k), k, baseFor(r.kind))
 		return
 	}
 	if !name.IsExported() {
@@ -197,6 +214,10 @@ func (r *reader) variable(name *ast.Ident, value ast.Expr) {
 	}
 	if lit == nil {
 		r.fail(name.Pos(), "%s must be a plain value, written as a contract.%s{...} literal (decision 0031)", name.Name, typeName(k))
+		return
+	}
+	if k == apiKind {
+		r.apiRoute(name, obj.Type(), lit)
 		return
 	}
 	d := declaration{kind: k, pkgPath: r.pkg.PkgPath, folder: r.folder, name: name.Name, where: r.pos(name.Pos())}
@@ -233,10 +254,58 @@ func (r *reader) variable(name *ast.Ident, value ast.Expr) {
 }
 
 func typeName(k kind) string {
-	if k == pageKind {
+	switch k {
+	case pageKind:
 		return "Page"
+	case layoutKind:
+		return "Layout"
 	}
-	return "Layout"
+	return "API"
+}
+
+func article(k kind) string {
+	if k == apiKind {
+		return "n"
+	}
+	return ""
+}
+
+// apiRoute reads an API route declaration (decision 0056).
+func (r *reader) apiRoute(name *ast.Ident, t types.Type, lit *ast.CompositeLit) {
+	d := declaration{kind: apiKind, pkgPath: r.pkg.PkgPath, folder: r.folder, name: name.Name, where: r.pos(name.Pos())}
+	if args := types.Unalias(t).(*types.Named).TypeArgs(); args != nil {
+		d.api.in, d.api.out = args.At(args.Len()-2), args.At(args.Len()-1)
+	}
+	for _, elt := range lit.Elts {
+		kv, ok := elt.(*ast.KeyValueExpr)
+		if !ok {
+			r.fail(elt.Pos(), "%s: name each field, as in Method: http.MethodGet", name.Name)
+			return
+		}
+		field := kv.Key.(*ast.Ident).Name
+		if field != "Method" && field != "Path" {
+			continue
+		}
+		s, ok := r.stringConstant(kv.Value)
+		if !ok {
+			r.fail(kv.Value.Pos(), "%s: %s must be a string constant (decision 0031)", name.Name, field)
+			return
+		}
+		if field == "Method" {
+			d.api.method = s
+		} else {
+			d.api.path = s
+		}
+	}
+	if d.api.method == "" {
+		r.fail(name.Pos(), "%s: Method is missing; use one of net/http's constants, such as http.MethodGet", name.Name)
+		return
+	}
+	if strings.HasPrefix(d.api.path, "/") {
+		r.fail(name.Pos(), "%s: Path is relative to the folder, so it can't start with /", name.Name)
+		return
+	}
+	r.decls = append(r.decls, d)
 }
 
 func (r *reader) stringConstant(e ast.Expr) (string, bool) {

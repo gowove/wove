@@ -172,7 +172,54 @@ func (g *tsTypes) fields(st *types.Struct, where string) []tsField {
 }
 
 func (g *tsTypes) object(st *types.Struct, where, indent string) string {
-	fields := g.fields(st, where)
+	return render(g.fields(st, where), indent)
+}
+
+// input is the TypeScript for an API route's input, split as the engine fills
+// it: fields tagged `path` come from the route's parameters, fields tagged
+// `query` from the query string, and, for methods with a body, the other
+// fields from the JSON body.
+func (g *tsTypes) input(t types.Type, method, where string) string {
+	hasBody := method != "GET" && method != "HEAD"
+	st, ok := types.Unalias(t).Underlying().(*types.Struct)
+	if !ok {
+		if hasBody {
+			return "{\n  body: " + g.expr(t, where) + "\n}"
+		}
+		return "{}"
+	}
+	var params, query []tsField
+	var rest []*types.Var
+	var tags []string
+	for i := range st.NumFields() {
+		f := st.Field(i)
+		tag := reflect.StructTag(st.Tag(i))
+		switch {
+		case !f.Exported():
+		case tag.Get("path") != "":
+			params = append(params, tsField{name: tag.Get("path"), typ: g.expr(f.Type(), where+"."+f.Name())})
+		case tag.Get("query") != "":
+			query = append(query, tsField{name: tag.Get("query"), typ: g.expr(f.Type(), where+"."+f.Name()), optional: true})
+		default:
+			rest = append(rest, f)
+			tags = append(tags, st.Tag(i))
+		}
+	}
+	var parts []tsField
+	if len(params) > 0 {
+		parts = append(parts, tsField{name: "params", typ: render(params, "")})
+	}
+	if len(query) > 0 {
+		parts = append(parts, tsField{name: "query", typ: render(query, "")})
+	}
+	if hasBody && len(rest) > 0 {
+		parts = append(parts, tsField{name: "body", typ: g.object(types.NewStruct(rest, tags), where, "")})
+	}
+	return render(parts, "")
+}
+
+// render writes fields as a TypeScript object type.
+func render(fields []tsField, indent string) string {
 	if len(fields) == 0 {
 		return "{}"
 	}
@@ -190,7 +237,7 @@ func (g *tsTypes) object(st *types.Struct, where, indent string) string {
 }
 
 // reserved are the names the generated file defines itself.
-var reserved = map[string]bool{"LoaderError": true, "Result": true, "PageLoaders": true, "LayoutLoaders": true}
+var reserved = map[string]bool{"LoaderError": true, "Result": true, "PageLoaders": true, "LayoutLoaders": true, "APIRoutes": true}
 
 var nonIdent = regexp.MustCompile(`[^A-Za-z0-9_]+`)
 

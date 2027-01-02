@@ -60,15 +60,24 @@ func Generate(cfg Config) ([]File, error) {
 	if err != nil {
 		return nil, err
 	}
-	pageDecls, layoutDecls, err := match(decls, pages, layouts, cfg.ViewExt)
+	var viewDecls, apiDecls []declaration
+	for _, d := range decls {
+		if d.kind == apiKind {
+			apiDecls = append(apiDecls, d)
+		} else {
+			viewDecls = append(viewDecls, d)
+		}
+	}
+	pageDecls, layoutDecls, err := match(viewDecls, pages, layouts, cfg.ViewExt)
+	apis, apiErr := matchAPIs(apiDecls)
+	if err = errors.Join(err, apiErr); err != nil {
+		return nil, err
+	}
+	goSrc, err := writeGo(pages, layouts, pageDecls, layoutDecls, apis)
 	if err != nil {
 		return nil, err
 	}
-	goSrc, err := writeGo(pages, layouts, pageDecls, layoutDecls)
-	if err != nil {
-		return nil, err
-	}
-	ts, err := writeTS(pages, layouts, pageDecls, layoutDecls)
+	ts, err := writeTS(pages, layouts, pageDecls, layoutDecls, apis)
 	if err != nil {
 		return nil, err
 	}
@@ -94,7 +103,7 @@ func match(decls []declaration, pages []view, layouts []string, ext string) (map
 		if d.kind == layoutKind {
 			set, by = layoutSet, byLayout
 		}
-		file := "app/" + folderFor(d.kind) + "/" + full + ext
+		file := baseFor(d.kind) + "/" + full + ext
 		switch other, dup := by[full]; {
 		case !set[full]:
 			errs = append(errs, fmt.Errorf("%s: %s points to %s, which doesn't exist", d.where, d.name, file))
@@ -109,6 +118,44 @@ func match(decls []declaration, pages []view, layouts []string, ext string) (map
 	return byPage, byLayout, errors.Join(errs...)
 }
 
+// apiRoute is an API route declaration with its full route pattern.
+type apiRoute struct {
+	declaration
+	pattern string
+}
+
+// matchAPIs gives each API route its full pattern, from its folder under
+// server/api/ and its Path (decision 0056), and checks there are no two for
+// one method and pattern.
+func matchAPIs(decls []declaration) ([]apiRoute, error) {
+	var out []apiRoute
+	seen := map[string]apiRoute{}
+	var errs []error
+	for _, d := range decls {
+		parts := []string{"api"}
+		for _, p := range []string{d.folder, d.api.path} {
+			if p = strings.Trim(p, "/"); p != "" {
+				parts = append(parts, p)
+			}
+		}
+		r := apiRoute{declaration: d, pattern: "/" + strings.Join(parts, "/")}
+		key := d.api.method + " " + r.pattern
+		if other, dup := seen[key]; dup {
+			errs = append(errs, fmt.Errorf("%s: %s and %s (%s) are both %s", d.where, d.name, other.name, other.where, key))
+			continue
+		}
+		seen[key] = r
+		out = append(out, r)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].pattern != out[j].pattern {
+			return out[i].pattern < out[j].pattern
+		}
+		return out[i].api.method < out[j].api.method
+	})
+	return out, errors.Join(errs...)
+}
+
 var nonIdentChars = regexp.MustCompile(`[^A-Za-z0-9_]`)
 
 // aliases names the import of each package the generated code uses.
@@ -116,7 +163,7 @@ func aliases(decls ...map[string]declaration) (map[string]string, []string) {
 	paths := map[string]string{} // package path -> folder
 	for _, m := range decls {
 		for _, d := range m {
-			paths[d.pkgPath] = strings.Trim(folderFor(d.kind)+"/"+d.folder, "/")
+			paths[d.pkgPath] = strings.Trim(strings.TrimPrefix(baseFor(d.kind), "app/")+"/"+d.folder, "/")
 		}
 	}
 	sorted := make([]string, 0, len(paths))
@@ -137,11 +184,15 @@ func aliases(decls ...map[string]declaration) (map[string]string, []string) {
 	return out, sorted
 }
 
-func writeGo(pages []view, layouts []string, pageDecls, layoutDecls map[string]declaration) ([]byte, error) {
-	alias, paths := aliases(pageDecls, layoutDecls)
+func writeGo(pages []view, layouts []string, pageDecls, layoutDecls map[string]declaration, apis []apiRoute) ([]byte, error) {
+	apiDecls := map[string]declaration{}
+	for _, a := range apis {
+		apiDecls[a.api.method+" "+a.pattern] = a.declaration
+	}
+	alias, paths := aliases(pageDecls, layoutDecls, apiDecls)
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "// %s\n\n", header)
-	b.WriteString("// Package wovegen registers the app's pages and layouts with the engine.\n")
+	b.WriteString("// Package wovegen registers the app's pages, layouts and API routes with the\n// engine.\n")
 	b.WriteString("// `wove prepare` writes it (decision 0043).\npackage wovegen\n\nimport (\n")
 	b.WriteString("\t\"github.com/gowove/wove/contract\"\n\t\"github.com/gowove/wove/engine\"\n")
 	if len(paths) > 0 {
@@ -150,7 +201,7 @@ func writeGo(pages []view, layouts []string, pageDecls, layoutDecls map[string]d
 	for _, p := range paths {
 		fmt.Fprintf(&b, "\t%s %q\n", alias[p], p)
 	}
-	b.WriteString(")\n\n// Register adds the app's pages and layouts to e.\nfunc Register(e *engine.Engine) {\n")
+	b.WriteString(")\n\n// Register adds the app's pages, layouts and API routes to e.\nfunc Register(e *engine.Engine) {\n")
 	for _, l := range layouts {
 		if d, ok := layoutDecls[l]; ok {
 			fmt.Fprintf(&b, "\te.Layout(%q, layout(%s.%s, %q))\n", l, alias[d.pkgPath], d.name, l)
@@ -163,6 +214,9 @@ func writeGo(pages []view, layouts []string, pageDecls, layoutDecls map[string]d
 			fmt.Fprintf(&b, "\te.Page(%q, contract.Page{View: %q})\n", v.route, v.path)
 		}
 	}
+	for _, a := range apis {
+		fmt.Fprintf(&b, "\te.APIRoute(%q, %s.%s)\n", a.pattern, alias[a.pkgPath], a.name)
+	}
 	b.WriteString("}\n\n")
 	b.WriteString("// page sets a page's view to its path under app/pages.\n")
 	b.WriteString("func page(p contract.Page, view string) contract.Page {\n\tp.View = view\n\treturn p\n}\n\n")
@@ -171,7 +225,7 @@ func writeGo(pages []view, layouts []string, pageDecls, layoutDecls map[string]d
 	return format.Source(b.Bytes())
 }
 
-func writeTS(pages []view, layouts []string, pageDecls, layoutDecls map[string]declaration) ([]byte, error) {
+func writeTS(pages []view, layouts []string, pageDecls, layoutDecls map[string]declaration, apis []apiRoute) ([]byte, error) {
 	g := newTSTypes()
 	loaders := func(d declaration, ok bool) string {
 		if !ok || len(d.loaders) == 0 {
@@ -205,6 +259,16 @@ func writeTS(pages []view, layouts []string, pageDecls, layoutDecls map[string]d
 	for _, l := range layouts {
 		d, ok := layoutDecls[l]
 		fmt.Fprintf(&b, "  %s: %s\n", tsKey(l), loaders(d, ok))
+	}
+	b.WriteString("}\n\n/** Each typed API route's input and output, by method and route (decision 0056). */\nexport interface APIRoutes {\n")
+	for _, a := range apis {
+		if a.api.in == nil {
+			continue // a contract.Handler has no types
+		}
+		where := a.where + ": " + a.name
+		in := strings.ReplaceAll(g.input(a.api.in, a.api.method, where), "\n", "\n    ")
+		out := strings.ReplaceAll(g.expr(a.api.out, where), "\n", "\n    ")
+		fmt.Fprintf(&b, "  %s: {\n    input: %s\n    output: %s\n  }\n", strconv.Quote(a.api.method+" "+a.pattern), in, out)
 	}
 	b.WriteString("}\n")
 	body := b.String()
