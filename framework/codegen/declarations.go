@@ -67,17 +67,27 @@ type declaration struct {
 
 func (d declaration) fullView() string { return path.Join(d.folder, d.view) }
 
-// loadDeclarations type-checks the packages under app/pages and app/layouts
-// and reads their declarations, without running them (decision 0031).
-func loadDeclarations(root string) ([]declaration, error) {
+// program is what the code generator reads from the app's Go code.
+type program struct {
+	decls  []declaration
+	config *configInfo // nil without a config package
+}
+
+// loadProgram type-checks the packages under app/pages, app/layouts and
+// server/api, and the config package, and reads their declarations, without
+// running them (decision 0031).
+func loadProgram(root string) (program, error) {
 	var patterns []string
 	for _, k := range kinds {
 		if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(baseFor(k)))); err == nil {
 			patterns = append(patterns, "./"+baseFor(k)+"/...")
 		}
 	}
+	if _, err := os.Stat(filepath.Join(root, "config")); err == nil {
+		patterns = append(patterns, "./config")
+	}
 	if len(patterns) == 0 {
-		return nil, nil
+		return program{}, nil
 	}
 	cfg := &packages.Config{
 		Mode: packages.NeedName | packages.NeedFiles | packages.NeedSyntax | packages.NeedTypes | packages.NeedTypesInfo |
@@ -88,7 +98,7 @@ func loadDeclarations(root string) ([]declaration, error) {
 	}
 	pkgs, err := packages.Load(cfg, patterns...)
 	if err != nil {
-		return nil, fmt.Errorf("reading the app's Go code: %w", err)
+		return program{}, fmt.Errorf("reading the app's Go code: %w", err)
 	}
 	sort.Slice(pkgs, func(i, j int) bool { return pkgs[i].PkgPath < pkgs[j].PkgPath })
 	var errs []error
@@ -98,14 +108,20 @@ func loadDeclarations(root string) ([]declaration, error) {
 		}
 	}
 	if len(errs) > 0 {
-		return nil, errors.Join(errs...)
+		return program{}, errors.Join(errs...)
 	}
-	var decls []declaration
+	var prog program
 	for _, p := range pkgs {
 		if len(p.GoFiles) == 0 {
 			continue
 		}
 		dir := filepath.Dir(p.GoFiles[0])
+		if dir == filepath.Join(root, "config") {
+			c, cerrs := readConfig(p)
+			prog.config = c
+			errs = append(errs, cerrs...)
+			continue
+		}
 		k, folder, ok := classify(root, dir)
 		if !ok {
 			continue
@@ -114,10 +130,10 @@ func loadDeclarations(root string) ([]declaration, error) {
 		for _, f := range p.Syntax {
 			r.file(f)
 		}
-		decls = append(decls, r.decls...)
+		prog.decls = append(prog.decls, r.decls...)
 		errs = append(errs, r.errs...)
 	}
-	return decls, errors.Join(errs...)
+	return prog, errors.Join(errs...)
 }
 
 // classify says which views folder dir is in, and where in it.
