@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -55,5 +56,26 @@ func TestPrepare(t *testing.T) {
 	}
 	if code := run([]string{"prepare", "-C", "/"}, &out, &errOut); code != 1 {
 		t.Errorf("outside a module: %d", code)
+	}
+}
+
+func TestDevCommand(t *testing.T) {
+	var out, errOut bytes.Buffer
+	if code := run([]string{"dev", "-nope"}, &out, &errOut); code != 2 {
+		t.Errorf("bad flag: %d", code)
+	}
+	if code := run([]string{"dev", "-C", "/"}, &out, &errOut); code != 1 || !strings.Contains(errOut.String(), "go.mod") {
+		t.Errorf("outside a module: %d %q", code, errOut.String())
+	}
+	errOut.Reset()
+	if code := run([]string{"dev", "-addr", "bad address"}, &out, &errOut); code != 1 {
+		t.Errorf("a bad address: %d %q", code, errOut.String())
+	}
+	// Serving stops when the context ends.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	out.Reset()
+	if code := devCommand(ctx, []string{"-addr", "127.0.0.1:0"}, &out, &errOut); code != 0 || !strings.Contains(out.String(), "serving on") {
+		t.Errorf("a cancelled dev server: %d %q %q", code, out.String(), errOut.String())
 	}
 }
