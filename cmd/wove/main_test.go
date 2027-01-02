@@ -79,3 +79,38 @@ func TestDevCommand(t *testing.T) {
 		t.Errorf("a cancelled dev server: %d %q %q", code, out.String(), errOut.String())
 	}
 }
+
+func TestBuild(t *testing.T) {
+	t.Setenv("GOWORK", "off")
+	wove, _ := filepath.Abs("../..")
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod":               "module example.com/app\n\ngo 1.25.0\n\nrequire github.com/gowove/wove v0.0.0\n\nreplace github.com/gowove/wove => " + wove + "\n",
+		"app/pages/index.html": "<h1>Home</h1>",
+		"main.go":              "package main\n\nimport \"example.com/app/internal/wovegen\"\n\nfunc main() { _ = wovegen.Views }\n",
+	}
+	for name, content := range files {
+		p := filepath.Join(dir, name)
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		os.WriteFile(p, []byte(content), 0o644)
+	}
+	var out, errOut bytes.Buffer
+	bin := filepath.Join(t.TempDir(), "app")
+	if code := run([]string{"build", "-C", dir, "-o", bin}, &out, &errOut); code != 0 {
+		t.Fatalf("build: %d %s", code, errOut.String())
+	}
+	if _, err := os.Stat(bin); err != nil || !strings.Contains(out.String(), bin) {
+		t.Errorf("the binary wasn't written: %v %q", err, out.String())
+	}
+	os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n\nfunc main() { undefined() }\n"), 0o644)
+	errOut.Reset()
+	if code := run([]string{"build", "-C", dir, "-o", bin}, &out, &errOut); code != 1 || !strings.Contains(errOut.String(), "undefined") {
+		t.Errorf("a Go error: %d %q", code, errOut.String())
+	}
+	if code := run([]string{"build", "-C", "/"}, &out, &errOut); code != 1 {
+		t.Errorf("outside a module: %d", code)
+	}
+	if code := run([]string{"build", "-nope"}, &out, &errOut); code != 2 {
+		t.Errorf("bad flag: %d", code)
+	}
+}
