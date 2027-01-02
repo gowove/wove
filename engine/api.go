@@ -45,6 +45,25 @@ func API[In, Out any](e *Engine, method, pattern string, fn func(ctx context.Con
 	}))
 }
 
+// APIWith adds a typed API route whose function also receives a dependency of
+// type D, provided with Provide (decision 0054). Building fails if none is.
+func APIWith[D, In, Out any](e *Engine, method, pattern string, fn func(ctx context.Context, deps D, in In) (Out, error)) {
+	e.apiNeeds = append(e.apiNeeds, apiNeed{pattern: pattern, method: method, t: reflect.TypeFor[D]()})
+	API(e, method, pattern, func(ctx context.Context, in In) (Out, error) {
+		deps, err := contract.Dependency[D](ctx)
+		if err != nil {
+			var zero Out
+			return zero, err
+		}
+		return fn(ctx, deps, in)
+	})
+}
+
+type apiNeed struct {
+	method, pattern string
+	t               reflect.Type
+}
+
 // MaxBodyBytes is the largest request body a typed API route reads: 1 MiB.
 const MaxBodyBytes = 1 << 20
 

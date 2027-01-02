@@ -18,6 +18,7 @@ type server struct {
 	desc     contract.Description
 	router   *router
 	shared   []contract.SharedValue
+	deps     contract.Dependencies
 }
 
 type paramsKey struct{}
@@ -66,7 +67,7 @@ func (s *server) serveAPI(w http.ResponseWriter, r *http.Request, rt *route, par
 		writeJSONError(w, http.StatusMethodNotAllowed, http.StatusText(http.StatusMethodNotAllowed))
 		return
 	}
-	ctx := context.WithValue(r.Context(), paramsKey{}, params)
+	ctx := contract.WithDependencies(context.WithValue(r.Context(), paramsKey{}, params), s.deps)
 	defer func() {
 		if v := recover(); v != nil {
 			s.opts.Logger.Error("panic in API route", "route", rt.pattern, "panic", fmt.Sprint(v), "stack", string(debug.Stack()))
@@ -103,7 +104,7 @@ func (s *server) servePage(w http.ResponseWriter, r *http.Request, rt *route, pa
 	if params == nil {
 		params = map[string]string{}
 	}
-	ctx := r.Context()
+	ctx := contract.WithDependencies(r.Context(), s.deps)
 
 	for _, m := range page.middleware {
 		next, panicMsg, err := runMiddleware(ctx, m, r)

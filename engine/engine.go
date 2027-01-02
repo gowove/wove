@@ -19,6 +19,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"reflect"
 	"slices"
 
 	"github.com/gowove/wove/contract"
@@ -51,6 +52,9 @@ type Engine struct {
 	shared     []contract.SharedValue
 	server     []func(http.Handler) http.Handler
 	apis       []apiEntry
+	deps       contract.Dependencies
+	depErrs    []error
+	apiNeeds   []apiNeed
 }
 
 type pageEntry struct {
@@ -76,7 +80,29 @@ func New(opts Options) *Engine {
 		opts:       opts,
 		layouts:    map[string]contract.Layout{},
 		middleware: map[string]contract.Middleware{},
+		deps:       contract.Dependencies{},
 	}
+}
+
+// Provide makes value available to every loader and API route that needs a
+// dependency of type D, such as the app's struct of services (decision 0054).
+// Each type is provided once.
+func Provide[D any](e *Engine, value D) {
+	e.provide(reflect.TypeFor[D](), value)
+}
+
+// ProvideValue is Provide with the value's own type, for callers that hold it
+// as any.
+func (e *Engine) ProvideValue(value any) {
+	e.provide(reflect.TypeOf(value), value)
+}
+
+func (e *Engine) provide(t reflect.Type, value any) {
+	if _, dup := e.deps[t]; dup {
+		e.depErrs = append(e.depErrs, fmt.Errorf("the dependency type %v is provided twice", t))
+		return
+	}
+	e.deps[t] = value
 }
 
 // Storage returns the engine's storage.
@@ -144,8 +170,13 @@ func (e *Engine) Build() (http.Handler, error) {
 		return nil, errors.New("engine: no renderer: set Options.Renderer")
 	}
 	desc := e.opts.Renderer.Describe()
-	var errs []error
+	errs := slices.Clone(e.depErrs)
 	fail := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
+	for _, n := range e.apiNeeds {
+		if _, ok := e.deps[n.t]; !ok {
+			fail("API route %s %s needs a dependency of type %v; provide one with engine.Provide", n.method, n.pattern, n.t)
+		}
+	}
 
 	sharedNames := map[string]bool{}
 	for _, v := range e.shared {
@@ -196,6 +227,7 @@ func (e *Engine) Build() (http.Handler, error) {
 		desc:     desc,
 		router:   rt,
 		shared:   slices.Clone(e.shared),
+		deps:     e.deps,
 	}
 	var h http.Handler = s
 	if len(desc.Routes) > 0 {
@@ -283,6 +315,11 @@ func (e *Engine) buildPage(p pageEntry, desc contract.Description) (*builtPage, 
 				return fmt.Errorf("%s: two loaders are named %q (loader names must be unique within a page and its layout)", where, name)
 			case l.IsRequired() && l.IsDeferred():
 				return fmt.Errorf("%s: the loader %q can't be both required and deferred", where, name)
+			}
+			if n, ok := l.(contract.NeedsDependency); ok {
+				if _, provided := e.deps[n.DependencyType()]; !provided {
+					return fmt.Errorf("%s: the loader %q needs a dependency of type %v; provide one with engine.Provide", where, name, n.DependencyType())
+				}
 			}
 			names[name] = true
 			built.loaders = append(built.loaders, job{loader: l, level: level, index: i})
