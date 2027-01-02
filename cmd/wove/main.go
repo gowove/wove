@@ -64,7 +64,7 @@ func prepare(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "wove prepare:\n%v\n", err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "wove prepare: wrote %s and %s\n", codegen.GoFile, codegen.TSFile)
+	fmt.Fprintf(stdout, "wove prepare: wrote %s, %s and %s\n", codegen.GoFile, codegen.ViewsFile, codegen.TSFile)
 	return 0
 }
 
