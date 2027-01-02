@@ -71,11 +71,14 @@ func TestDevCommand(t *testing.T) {
 	if code := run([]string{"dev", "-addr", "bad address"}, &out, &errOut); code != 1 {
 		t.Errorf("a bad address: %d %q", code, errOut.String())
 	}
-	// Serving stops when the context ends.
+	// Serving stops when the context ends. It runs in an empty module, so
+	// nothing is generated in this repository.
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/empty\n\ngo 1.25.0\n"), 0o644)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	out.Reset()
-	if code := devCommand(ctx, []string{"-addr", "127.0.0.1:0"}, &out, &errOut); code != 0 || !strings.Contains(out.String(), "serving on") {
+	if code := devCommand(ctx, []string{"-C", dir, "-addr", "127.0.0.1:0"}, &out, &errOut); code != 0 || !strings.Contains(out.String(), "serving on") {
 		t.Errorf("a cancelled dev server: %d %q %q", code, out.String(), errOut.String())
 	}
 }

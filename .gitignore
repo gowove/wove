@@ -12,3 +12,7 @@
 .DS_Store
 .env
 .env.*
+
+# Wove's own generated code, should a command ever run in this repository
+/internal/wovegen/
+/.wove/

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"github.com/gowove/wove/internal/benchproject"
 	"strings"
 	"testing"
 )
@@ -121,6 +122,35 @@ func TestStaticMatchIsUnderOneMicrosecond(t *testing.T) {
 	result := testing.Benchmark(BenchmarkMatchStatic)
 	if ns := result.NsPerOp(); ns >= 1000 {
 		t.Fatalf("matching a static route takes %d ns, over the 1 µs budget", ns)
+	}
+}
+
+// TestMatchAtScaleIsUnderOneMicrosecond checks the same budget with the
+// routes of the 1,000-page benchmark project (testing.md).
+func TestMatchAtScaleIsUnderOneMicrosecond(t *testing.T) {
+	if testing.Short() || raceEnabled {
+		t.Skip("benchmark-based budget check; not meaningful under the race detector")
+	}
+	for name, bench := range map[string]func(*testing.B){"static": BenchmarkMatchStatic1000, "dynamic": BenchmarkMatchDynamic1000} {
+		if ns := testing.Benchmark(bench).NsPerOp(); ns >= 1000 {
+			t.Errorf("matching a %s route among 1,000 takes %d ns, over the 1 µs budget", name, ns)
+		}
+	}
+}
+
+func BenchmarkMatchStatic1000(b *testing.B) {
+	rt := testRouter(b, benchproject.Routes(1000)...)
+	b.ReportAllocs()
+	for b.Loop() {
+		rt.match("/s099/p7")
+	}
+}
+
+func BenchmarkMatchDynamic1000(b *testing.B) {
+	rt := testRouter(b, benchproject.Routes(1000)...)
+	b.ReportAllocs()
+	for b.Loop() {
+		rt.match("/s099/item-42")
 	}
 }
 

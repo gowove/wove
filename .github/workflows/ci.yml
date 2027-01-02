@@ -57,7 +57,7 @@ jobs:
           go-version-file: go.mod
       - run: echo "GOFLAGS=-mod=readonly" >> "$GITHUB_ENV"
       - name: Time budgets, without the race detector
-        run: go test -run='UnderOne' ./...
+        run: go test -run='UnderOne|TestBudgets' ./...
       - name: Compare with the base branch
         if: github.event_name == 'pull_request'
         run: |
