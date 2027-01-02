@@ -111,10 +111,12 @@ func TestStaticMatchDoesNotAllocate(t *testing.T) {
 }
 
 // The time budget: under 1 µs for a static route (testing.md). The measurement
-// is around 15 ns, so a noisy runner can't fail it by accident.
+// is around 15 ns, so a noisy runner can't fail it by accident. It's skipped
+// under the race detector, which slows matching down a hundredfold; CI's bench
+// job runs it without.
 func TestStaticMatchIsUnderOneMicrosecond(t *testing.T) {
-	if testing.Short() {
-		t.Skip("benchmark-based budget check")
+	if testing.Short() || raceEnabled {
+		t.Skip("benchmark-based budget check; not meaningful under the race detector")
 	}
 	result := testing.Benchmark(BenchmarkMatchStatic)
 	if ns := result.NsPerOp(); ns >= 1000 {
