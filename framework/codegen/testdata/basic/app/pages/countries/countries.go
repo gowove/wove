@@ -22,7 +22,7 @@ var Country = contract.Page{
 	Layout: "plain",
 	Loaders: []contract.Loader{
 		contract.Load[countries.Details]{Name: countryLoader, Required: true, Func: loadCountry},
-		&contract.Load[int]{Name: "visits", Func: func(context.Context, contract.Input) (int, error) { return 1, nil }},
+		&contract.Load[int]{Name: "visits", Deferred: true, Func: func(context.Context, contract.Input) (int, error) { return 1, nil }},
 	},
 }
 

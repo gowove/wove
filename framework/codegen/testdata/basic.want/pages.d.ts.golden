@@ -20,7 +20,7 @@ export interface PageLoaders {
   }
   "/countries/[code]": {
     country: Result<Details>
-    visits: Result<number>
+    visits?: Result<number>
   }
   "/regions/[region]": {
     region: Result<RegionsSummary>

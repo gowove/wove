@@ -175,6 +175,11 @@ func TestErrors(t *testing.T) {
 			"app/pages/p.go": imports + "var n = \"x\"\n\nvar Home = contract.Page{View: \"index\", Loaders: []contract.Loader{\n" +
 				"\tcontract.Load[int]{Name: n, Func: func(context.Context, contract.Input) (int, error) { return 0, nil }},\n}}\n",
 		}, "app/pages/p.go:14: Home: loader 1: Name must be a string constant (decision 0031)"},
+		{"Deferred computed", map[string]string{
+			"app/pages/index.html": "",
+			"app/pages/p.go": imports + "var d = true\n\nvar Home = contract.Page{View: \"index\", Loaders: []contract.Loader{\n" +
+				"\tcontract.Load[int]{Name: \"x\", Deferred: d, Func: func(context.Context, contract.Input) (int, error) { return 0, nil }},\n}}\n",
+		}, "Home: loader 1: Deferred must be true or false"},
 		{"loaders built at runtime", map[string]string{
 			"app/pages/index.html": "",
 			"app/pages/p.go":       imports + "func loaders() []contract.Loader { return nil }\n\nvar Home = contract.Page{View: \"index\", Loaders: loaders()}\n",

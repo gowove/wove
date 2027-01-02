@@ -181,7 +181,13 @@ func writeTS(pages []view, layouts []string, pageDecls, layoutDecls map[string]d
 		b.WriteString("{\n")
 		for _, l := range d.loaders {
 			typ := g.expr(l.data, d.where+": loader "+strconv.Quote(l.name))
-			fmt.Fprintf(&b, "    %s: Result<%s>\n", tsKey(l.name), strings.ReplaceAll(typ, "\n", "\n    "))
+			// A deferred loader's result is missing until the browser fetches
+			// it (decision 0014).
+			opt := ""
+			if l.deferred {
+				opt = "?"
+			}
+			fmt.Fprintf(&b, "    %s%s: Result<%s>\n", tsKey(l.name), opt, strings.ReplaceAll(typ, "\n", "\n    "))
 		}
 		b.WriteString("  }")
 		return b.String()

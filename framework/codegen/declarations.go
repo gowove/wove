@@ -34,8 +34,9 @@ func folderFor(k kind) string {
 }
 
 type loaderInfo struct {
-	name string
-	data types.Type
+	name     string
+	data     types.Type
+	deferred bool
 }
 
 // declaration is a page or layout declaration read from the app's source.
@@ -274,6 +275,14 @@ func (r *reader) loaders(decl string, e ast.Expr) ([]loaderInfo, bool) {
 			if !ok {
 				r.fail(f.Pos(), "%s: loader %d: name each field, as in Name: \"countries\"", decl, i+1)
 				return nil, false
+			}
+			if kv.Key.(*ast.Ident).Name == "Deferred" {
+				tv, ok := r.pkg.TypesInfo.Types[kv.Value]
+				if !ok || tv.Value == nil || tv.Value.Kind() != constant.Bool {
+					r.fail(kv.Value.Pos(), "%s: loader %d: Deferred must be true or false, not computed (decision 0031)", decl, i+1)
+					return nil, false
+				}
+				info.deferred = constant.BoolVal(tv.Value)
 			}
 			if kv.Key.(*ast.Ident).Name == "Name" {
 				s, ok := r.stringConstant(kv.Value)
