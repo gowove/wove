@@ -35,6 +35,36 @@ export interface LayoutLoaders {
   plain: {}
 }
 
+/** Each typed API route's input and output, by method and route (decision 0056). */
+export interface APIRoutes {
+  "GET /api/countries": {
+    input: {}
+    output: CountriesSummary[] | null
+  }
+  "GET /api/countries/[code]": {
+    input: {
+      params: {
+        code: string
+      }
+      query: {
+        fields?: string
+      }
+    }
+    output: Details
+  }
+  "POST /api/countries/[code]/notes": {
+    input: {
+      params: {
+        code: string
+      }
+      body: {
+        text: string
+      }
+    }
+    output: number
+  }
+}
+
 export interface Details {
   capital: string | null
   population: number

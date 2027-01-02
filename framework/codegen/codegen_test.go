@@ -138,6 +138,8 @@ func writeApp(t *testing.T, files map[string]string) string {
 
 const imports = "package p\n\nimport (\n\t\"context\"\n\n\t\"github.com/gowove/wove/contract\"\n)\n\nvar _ context.Context\n\n"
 
+const apiImports = "package p\n\nimport (\n\t\"net/http\"\n\n\t\"github.com/gowove/wove/contract\"\n)\n\n"
+
 func TestErrors(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -198,6 +200,25 @@ func TestErrors(t *testing.T) {
 		{"no View", map[string]string{
 			"app/pages/p.go": imports + `var Home = contract.Page{Layout: "plain"}` + "\n",
 		}, "Home: View is missing"},
+		{"two API routes for one method and path", map[string]string{
+			"server/api/p.go": apiImports + "var A = contract.Handler{Method: http.MethodGet, Path: \"x\", Handler: http.NotFoundHandler()}\n" +
+				"var B = contract.Handler{Method: http.MethodGet, Path: \"x\", Handler: http.NotFoundHandler()}\n",
+		}, "server/api/p.go:10: B and A (server/api/p.go:9) are both GET /api/x"},
+		{"API route without a method", map[string]string{
+			"server/api/p.go": apiImports + "var A = contract.Handler{Path: \"x\", Handler: http.NotFoundHandler()}\n",
+		}, "A: Method is missing"},
+		{"API path computed", map[string]string{
+			"server/api/p.go": apiImports + "var p = \"x\"\n\nvar A = contract.Handler{Method: http.MethodGet, Path: p, Handler: http.NotFoundHandler()}\n",
+		}, "A: Path must be a string constant (decision 0031)"},
+		{"API path absolute", map[string]string{
+			"server/api/p.go": apiImports + "var A = contract.Handler{Method: http.MethodGet, Path: \"/x\", Handler: http.NotFoundHandler()}\n",
+		}, "A: Path is relative to the folder"},
+		{"API route in pages", map[string]string{
+			"app/pages/p.go": apiImports + "var A = contract.Handler{Method: http.MethodGet, Handler: http.NotFoundHandler()}\n",
+		}, "A is an API route declaration, but it's in app/pages"},
+		{"API route not a literal", map[string]string{
+			"server/api/p.go": apiImports + "func h() contract.Handler { return contract.Handler{Handler: http.NotFoundHandler()} }\n\nvar A = h()\n",
+		}, "A must be a plain value, written as a contract.API{...} literal"},
 		{"Go error", map[string]string{
 			"app/pages/p.go": "package p\n\nvar x int = \"text\"\n",
 		}, "cannot use"},
