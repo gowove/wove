@@ -62,7 +62,9 @@ func stopRank(j job, o outcome) (rank, bool) {
 	case o.err == nil:
 		return rank{}, false
 	}
-	if _, ok := contract.AsStop(o.err); ok {
+	// A deferred loader can't stop the page: its stop counts as an ordinary
+	// error (decision 0014).
+	if _, ok := contract.AsStop(o.err); ok && !j.loader.IsDeferred() {
 		return rank{level: j.level, kind: explicitStop, index: j.index}, true
 	}
 	if j.loader.IsRequired() {

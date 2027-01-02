@@ -31,7 +31,16 @@ type RenderedPage struct {
 	Title string
 	// Props holds the loaders' results and the shared values.
 	Props Props
+	// Deferred names the deferred loaders left out of Props, which the browser
+	// fetches straight afterwards with a partial rerun (decision 0014). It's
+	// only set for adapters that declare DeferredLoaders.
+	Deferred []string
 }
+
+// RerunHeader is the request header that asks for a partial rerun: a GET to
+// the page's own URL with the loaders to rerun, separated by commas
+// (decision 0055). The answer is JSON: {"loaders": {...}, "shared": {...}}.
+const RerunHeader = "X-Wove-Loaders"
 
 // Description says what an adapter is and which optional features it supports.
 type Description struct {

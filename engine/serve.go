@@ -106,32 +106,60 @@ func (s *server) servePage(w http.ResponseWriter, r *http.Request, rt *route, pa
 	}
 	ctx := contract.WithDependencies(r.Context(), s.deps)
 
+	// A partial rerun (decision 0014) asks for named loaders with a header,
+	// if the adapter supports it; otherwise the whole page is loaded again.
+	header, rerun := r.Header[http.CanonicalHeaderKey(contract.RerunHeader)]
+	rerun = rerun && s.desc.Features.PartialReruns
+	if s.desc.Features.PartialReruns {
+		w.Header().Add("Vary", contract.RerunHeader)
+	}
+
 	for _, m := range page.middleware {
 		next, panicMsg, err := runMiddleware(ctx, m, r)
 		if panicMsg != "" {
 			s.opts.Logger.Error("panic in route middleware", "route", rt.pattern, "panic", panicMsg)
-			s.renderError(w, r, http.StatusInternalServerError, s.panicMessage(panicMsg))
+			s.fail(w, r, rerun, http.StatusInternalServerError, s.panicMessage(panicMsg))
 			return
 		}
 		if err != nil {
-			s.writeStopOrError(w, r, err, rt.pattern)
+			s.writeStopOrError(w, r, rerun, err, rt.pattern)
 			return
 		}
 		ctx = next
+	}
+
+	jobs := page.loaders
+	var deferred []string
+	switch {
+	case rerun:
+		var ok bool
+		if jobs, ok = selectLoaders(page.loaders, strings.Join(header, ",")); !ok {
+			writeJSONError(w, http.StatusBadRequest, "The "+contract.RerunHeader+" header must name loaders of this page or its layout.")
+			return
+		}
+	case s.desc.Features.DeferredLoaders:
+		jobs = nil
+		for _, j := range page.loaders {
+			if j.loader.IsDeferred() {
+				deferred = append(deferred, j.loader.LoaderName())
+			} else {
+				jobs = append(jobs, j)
+			}
+		}
 	}
 
 	// One scope per request, after middleware so shared calls see what it put
 	// on the context, for loaders sharing calls with contract.Once (decision 0052).
 	ctx = contract.WithRequestScope(ctx)
 	in := contract.Input{Params: params, Query: r.URL.Query()}
-	stop, outcomes := runLoaders(ctx, page.loaders, in)
+	stop, outcomes := runLoaders(ctx, jobs, in)
 	if stop != nil {
 		if stop.panicked {
 			s.opts.Logger.Error("panic in loader", "route", rt.pattern, "panic", stop.panicMsg)
-			s.renderError(w, r, http.StatusInternalServerError, s.panicMessage(stop.panicMsg))
+			s.fail(w, r, rerun, http.StatusInternalServerError, s.panicMessage(stop.panicMsg))
 			return
 		}
-		s.writeStopOrError(w, r, stop.err, rt.pattern)
+		s.writeStopOrError(w, r, rerun, stop.err, rt.pattern)
 		return
 	}
 
@@ -140,7 +168,10 @@ func (s *server) servePage(w http.ResponseWriter, r *http.Request, rt *route, pa
 		Shared:  make(map[string]any, len(s.shared)),
 	}
 	for i, o := range outcomes {
-		name := page.loaders[i].loader.LoaderName()
+		name := jobs[i].loader.LoaderName()
+		if _, isStop := contract.AsStop(o.err); isStop {
+			s.opts.Logger.Warn("a deferred loader returned an error page or a redirect, which counts as an error", "route", rt.pattern, "loader", name)
+		}
 		if o.err != nil {
 			s.opts.Logger.Warn("loader failed", "route", rt.pattern, "loader", name, "error", o.err)
 			props.Loaders[name] = contract.Result{Error: &contract.ResultError{
@@ -155,14 +186,21 @@ func (s *server) servePage(w http.ResponseWriter, r *http.Request, rt *route, pa
 		value, panicMsg := sharedValue(ctx, v)
 		if panicMsg != "" {
 			s.opts.Logger.Error("panic in shared value", "name", v.SharedName(), "panic", panicMsg)
-			s.renderError(w, r, http.StatusInternalServerError, s.panicMessage(panicMsg))
+			s.fail(w, r, rerun, http.StatusInternalServerError, s.panicMessage(panicMsg))
 			return
 		}
 		props.Shared[v.SharedName()] = value
 	}
 
+	if rerun {
+		// Never cached (decision 0014); shared values are sent again.
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, map[string]any{"loaders": props.Loaders, "shared": props.Shared})
+		return
+	}
+
 	tw := &trackingWriter{ResponseWriter: w}
-	panicMsg, err := s.render(tw, r, rt.pattern, page, props)
+	panicMsg, err := s.render(tw, r, rt.pattern, page, props, deferred)
 	switch {
 	case panicMsg != "":
 		s.opts.Logger.Error("panic while rendering a page", "route", rt.pattern, "panic", panicMsg)
@@ -179,7 +217,7 @@ func (s *server) servePage(w http.ResponseWriter, r *http.Request, rt *route, pa
 
 // render computes the title and has the adapter render the page, turning a
 // panic in either into a message.
-func (s *server) render(w http.ResponseWriter, r *http.Request, pattern string, page *builtPage, props contract.Props) (panicMsg string, err error) {
+func (s *server) render(w http.ResponseWriter, r *http.Request, pattern string, page *builtPage, props contract.Props, deferred []string) (panicMsg string, err error) {
 	defer func() {
 		if v := recover(); v != nil {
 			panicMsg = fmt.Sprintf("%v\n%s", v, debug.Stack())
@@ -190,11 +228,12 @@ func (s *server) render(w http.ResponseWriter, r *http.Request, pattern string, 
 		title = page.page.Head.TitleFunc(props)
 	}
 	return "", s.renderer.RenderPage(w, r, contract.RenderedPage{
-		Route:  pattern,
-		View:   page.view,
-		Layout: page.layoutView,
-		Title:  title,
-		Props:  props,
+		Route:    pattern,
+		View:     page.view,
+		Layout:   page.layoutView,
+		Title:    title,
+		Props:    props,
+		Deferred: deferred,
 	})
 }
 
@@ -221,18 +260,51 @@ func sharedValue(ctx context.Context, v contract.SharedValue) (value any, panicM
 }
 
 // writeStopOrError writes an explicit stop, or an error page for an ordinary
-// error (a failed required loader or middleware).
-func (s *server) writeStopOrError(w http.ResponseWriter, r *http.Request, err error, pattern string) {
+// error (a failed required loader or middleware). A partial rerun gets errors
+// as JSON, and redirects as redirects, which the browser follows.
+func (s *server) writeStopOrError(w http.ResponseWriter, r *http.Request, rerun bool, err error, pattern string) {
 	if stop, ok := contract.AsStop(err); ok {
 		if stop.IsRedirect() {
 			s.redirect(w, r, stop.Location, stop.Status)
 			return
 		}
-		s.renderError(w, r, stop.Status, stop.Message)
+		s.fail(w, r, rerun, stop.Status, stop.Message)
 		return
 	}
 	s.opts.Logger.Error("a required loader or middleware failed", "route", pattern, "error", err)
-	s.renderError(w, r, contract.ErrorStatus(err), s.errorMessage(err))
+	s.fail(w, r, rerun, contract.ErrorStatus(err), s.errorMessage(err))
+}
+
+// fail writes an error: an error page, or JSON for a partial rerun.
+func (s *server) fail(w http.ResponseWriter, r *http.Request, rerun bool, status int, message string) {
+	if !rerun {
+		s.renderError(w, r, status, message)
+		return
+	}
+	if status < 400 || status > 599 {
+		status = http.StatusInternalServerError
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSONError(w, status, message)
+}
+
+// selectLoaders picks the loaders a partial rerun names, in their declared
+// order. Every name must belong to the page or its layout.
+func selectLoaders(all []job, header string) ([]job, bool) {
+	want := map[string]bool{}
+	for _, name := range strings.Split(header, ",") {
+		if name = strings.TrimSpace(name); name != "" {
+			want[name] = true
+		}
+	}
+	var out []job
+	for _, j := range all {
+		if want[j.loader.LoaderName()] {
+			out = append(out, j)
+			delete(want, j.loader.LoaderName())
+		}
+	}
+	return out, len(want) == 0 && len(out) > 0
 }
 
 func (s *server) redirect(w http.ResponseWriter, r *http.Request, location string, status int) {

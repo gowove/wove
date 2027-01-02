@@ -53,10 +53,11 @@ type NewEngine func(app App) (http.Handler, error)
 // recorder is the suite's renderer. It answers a page with the rendered page as
 // JSON, and an error with its status and message.
 type recorder struct {
-	mu      sync.Mutex
-	pages   int
-	errors  int
-	layouts []string
+	mu       sync.Mutex
+	pages    int
+	errors   int
+	layouts  []string
+	features contract.Features
 }
 
 func (r *recorder) Describe() contract.Description {
@@ -64,7 +65,7 @@ func (r *recorder) Describe() contract.Description {
 	if layouts == nil {
 		layouts = []string{contract.DefaultLayout, "wide"}
 	}
-	return contract.Description{Name: "conformance", Extension: ".test", Layouts: layouts}
+	return contract.Description{Name: "conformance", Extension: ".test", Layouts: layouts, Features: r.features}
 }
 
 func (r *recorder) RenderPage(w http.ResponseWriter, _ *http.Request, page contract.RenderedPage) error {
@@ -88,11 +89,12 @@ func (r *recorder) RenderError(w http.ResponseWriter, _ *http.Request, status in
 
 // rendered is a page as the recorder wrote it, decoded.
 type rendered struct {
-	Route  string
-	View   string
-	Layout string
-	Title  string
-	Props  struct {
+	Route    string
+	View     string
+	Layout   string
+	Title    string
+	Deferred []string
+	Props    struct {
 		Loaders map[string]struct {
 			Data  any                   `json:"data"`
 			Error *contract.ResultError `json:"error"`
@@ -107,6 +109,7 @@ type response struct {
 	body     string
 	location string
 	page     rendered
+	header   http.Header
 }
 
 type harness struct {
@@ -128,7 +131,15 @@ func (h harness) serve(app App, path string) response {
 
 func do(t *testing.T, handler http.Handler, path string) response {
 	t.Helper()
+	return doWith(t, handler, path, nil)
+}
+
+func doWith(t *testing.T, handler http.Handler, path string, header http.Header) response {
+	t.Helper()
 	req := httptest.NewRequest(http.MethodGet, path, nil)
+	for k, v := range header {
+		req.Header[k] = v
+	}
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	res := response{
@@ -136,6 +147,7 @@ func do(t *testing.T, handler http.Handler, path string) response {
 		kind:     rec.Header().Get("X-Conformance"),
 		body:     rec.Body.String(),
 		location: rec.Header().Get("Location"),
+		header:   rec.Header(),
 	}
 	if res.kind == "page" {
 		if err := json.Unmarshal(rec.Body.Bytes(), &res.page); err != nil {
@@ -202,6 +214,8 @@ func Engine(t *testing.T, newEngine NewEngine) {
 		{"SharedValues", testShared},
 		{"LoadersShareRequestsWithOnce", testOnce},
 		{"LoadersReceiveDependencies", testDependencies},
+		{"PartialReruns", testPartialReruns},
+		{"DeferredLoaders", testDeferred},
 		{"StartupChecks", testStartupChecks},
 	}
 	for _, tt := range tests {
@@ -832,5 +846,152 @@ func testDependencies(t *testing.T, h harness) {
 	app.Dependencies = []any{Services{}, Services{}}
 	if _, err := h.newEngine(withRecorder(app)); err == nil {
 		t.Error("providing one dependency type twice must fail at startup")
+	}
+}
+
+// rerunBody is a partial rerun's answer, decoded.
+type rerunBody struct {
+	Loaders map[string]struct {
+		Data  any                   `json:"data"`
+		Error *contract.ResultError `json:"error"`
+	} `json:"loaders"`
+	Shared map[string]any `json:"shared"`
+	Error  *struct {
+		Status  int    `json:"status"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+func decodeRerun(t *testing.T, res response) rerunBody {
+	t.Helper()
+	var b rerunBody
+	if err := json.Unmarshal([]byte(res.body), &b); err != nil {
+		t.Fatalf("a partial rerun answers JSON; got status %d, %q: %v", res.status, res.body, err)
+	}
+	return b
+}
+
+func rerunOf(names string) http.Header {
+	return http.Header{http.CanonicalHeaderKey(contract.RerunHeader): {names}}
+}
+
+func testPartialReruns(t *testing.T, h harness) {
+	var aRuns atomic.Int32
+	app := App{
+		Renderer: &recorder{features: contract.Features{PartialReruns: true}},
+		Layouts:  map[string]contract.Layout{contract.DefaultLayout: {View: "default", Loaders: []contract.Loader{data("menu", "home")}}},
+		Middleware: map[string]contract.Middleware{
+			"gate": func(ctx context.Context, r *http.Request) (context.Context, error) {
+				switch {
+				case r.URL.Query().Has("deny"):
+					return ctx, contract.ErrorPage(http.StatusForbidden, "No entry")
+				case r.URL.Query().Has("login"):
+					return ctx, contract.Redirect("/login", 0)
+				}
+				return ctx, nil
+			},
+		},
+		Shared: []contract.SharedValue{contract.Share[string]{Name: "user", Func: func(context.Context) string { return "ada" }}},
+		Pages: []PageRoute{
+			page("/", contract.Page{View: "index", Middleware: []string{"gate"}, Loaders: []contract.Loader{
+				contract.Load[string]{Name: "a", Func: func(context.Context, contract.Input) (string, error) { aRuns.Add(1); return "A", nil }},
+				data("b", "B"),
+			}}),
+			page("/broken", contract.Page{View: "broken", Loaders: []contract.Loader{failing("x", errPlain, true)}}),
+		},
+	}
+	handler, err := h.newEngine(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res := do(t, handler, "/"); !strings.Contains(res.header.Get("Vary"), contract.RerunHeader) {
+		t.Errorf("Vary %q: a page that can be rerun must vary on %s, so caches keep the answers apart", res.header.Get("Vary"), contract.RerunHeader)
+	}
+	aRuns.Store(0)
+	res := doWith(t, handler, "/", rerunOf("b, menu"))
+	body := decodeRerun(t, res)
+	if res.status != 200 || len(body.Loaders) != 2 || body.Loaders["b"].Data != "B" || body.Loaders["menu"].Data != "home" {
+		t.Errorf("status %d, loaders %+v: a partial rerun answers only the named loaders, the layout's included", res.status, body.Loaders)
+	}
+	if aRuns.Load() != 0 {
+		t.Error("a partial rerun must not run loaders it doesn't name")
+	}
+	if body.Shared["user"] != "ada" {
+		t.Errorf("shared %v: shared values are sent again with every partial rerun", body.Shared)
+	}
+	if res.header.Get("Cache-Control") != "no-store" {
+		t.Errorf("Cache-Control %q: partial reruns aren't cached", res.header.Get("Cache-Control"))
+	}
+	for _, names := range []string{"nope", "b,nope", ""} {
+		if res := doWith(t, handler, "/", rerunOf(names)); res.status != 400 {
+			t.Errorf("%s: %q: status %d, want 400 for a name that isn't the page's or its layout's", contract.RerunHeader, names, res.status)
+		}
+	}
+	res = doWith(t, handler, "/?deny", rerunOf("b"))
+	if b := decodeRerun(t, res); res.status != 403 || b.Error == nil || b.Error.Message != "No entry" {
+		t.Errorf("status %d, %q: a partial rerun goes through route middleware again, and gets its stops as JSON", res.status, res.body)
+	}
+	if res := doWith(t, handler, "/?login", rerunOf("b")); res.status != 302 || res.location != "/login" {
+		t.Errorf("status %d, location %q: a redirect from a partial rerun is a redirect, which the browser follows", res.status, res.location)
+	}
+	res = doWith(t, handler, "/broken", rerunOf("x"))
+	if b := decodeRerun(t, res); res.status != 500 || b.Error == nil || strings.Contains(res.body, errPlain.Error()) {
+		t.Errorf("status %d, %q: a failed required loader in a rerun is a JSON error, without internal text", res.status, res.body)
+	}
+
+	// An adapter without partial reruns gets the whole page.
+	app.Renderer = &recorder{}
+	handler, err = h.newEngine(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res := doWith(t, handler, "/", rerunOf("b")); res.kind != "page" || len(res.page.Props.Loaders) != 3 {
+		t.Errorf("kind %q, loaders %d: without partial reruns, the header is ignored and the whole page is loaded", res.kind, len(res.page.Props.Loaders))
+	}
+}
+
+func testDeferred(t *testing.T, h harness) {
+	var slowRuns atomic.Int32
+	slow := contract.Load[string]{Name: "slow", Deferred: true, Func: func(context.Context, contract.Input) (string, error) {
+		slowRuns.Add(1)
+		return "later", nil
+	}}
+	app := App{
+		Renderer: &recorder{features: contract.Features{DeferredLoaders: true, PartialReruns: true}},
+		Pages: []PageRoute{
+			page("/", contract.Page{View: "index", Loaders: []contract.Loader{data("fast", "now"), slow}}),
+			page("/stop", contract.Page{View: "stop", Loaders: []contract.Loader{
+				contract.Load[string]{Name: "d", Deferred: true, Func: func(context.Context, contract.Input) (string, error) {
+					return "", contract.Redirect("/elsewhere", 0)
+				}},
+			}}),
+		},
+	}
+	handler, err := h.newEngine(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := do(t, handler, "/")
+	if _, has := res.page.Props.Loaders["slow"]; has || slowRuns.Load() != 0 {
+		t.Error("a deferred loader is left out of the first response, for an adapter that supports them")
+	}
+	if len(res.page.Deferred) != 1 || res.page.Deferred[0] != "slow" {
+		t.Errorf("Deferred %v: the adapter is told which loaders the browser fetches afterwards", res.page.Deferred)
+	}
+	if b := decodeRerun(t, doWith(t, handler, "/", rerunOf("slow"))); b.Loaders["slow"].Data != "later" {
+		t.Errorf("loaders %+v: the browser fetches deferred loaders with a partial rerun", b.Loaders)
+	}
+
+	app.Renderer = &recorder{}
+	handler, err = h.newEngine(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res := do(t, handler, "/"); res.page.Props.Loaders["slow"].Data != "later" || len(res.page.Deferred) != 0 {
+		t.Errorf("loaders %+v: without deferred loaders, the adapter gets them run as normal loaders", res.page.Props.Loaders)
+	}
+	res = do(t, handler, "/stop")
+	if res.status != 200 || res.page.Props.Loaders["d"].Error == nil {
+		t.Errorf("status %d: a deferred loader can only return data or an error; its redirect counts as an error", res.status)
 	}
 }
