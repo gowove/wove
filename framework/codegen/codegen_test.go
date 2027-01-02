@@ -222,6 +222,24 @@ func TestErrors(t *testing.T) {
 		{"Go error", map[string]string{
 			"app/pages/p.go": "package p\n\nvar x int = \"text\"\n",
 		}, "cannot use"},
+		{"config without Config", map[string]string{
+			"config/config.go": "package config\n\ntype Settings struct{}\n",
+		}, "must declare type Config struct"},
+		{"config not a struct", map[string]string{
+			"config/config.go": "package config\n\ntype Config int\n",
+		}, "Config must be a struct"},
+		{"config Default's signature", map[string]string{
+			"config/config.go": "package config\n\ntype Config struct{}\n\nfunc Default() *Config { return nil }\n",
+		}, "Default must be func Default() Config"},
+		{"config Validate's signature", map[string]string{
+			"config/config.go": "package config\n\ntype Config struct{}\n\nfunc (Config) Validate() bool { return true }\n",
+		}, "Validate must be func (Config) Validate() error"},
+		{"config field type", map[string]string{
+			"config/config.go": "package config\n\ntype Config struct{ Limits map[string]int }\n",
+		}, "Config.Limits: a map[string]int can't be read"},
+		{"config variable twice", map[string]string{
+			"config/config.go": "package config\n\ntype Config struct {\n\tPort int `env:\"PORT\"`\n\tOther int `env:\"PORT\"`\n}\n",
+		}, "Config.Port and Config.Other both read PORT"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

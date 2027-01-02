@@ -65,6 +65,11 @@ export interface APIRoutes {
   }
 }
 
+/** The config's public section, which may be sent to the browser (decision 0023). */
+export type PublicConfig = {
+  siteName: string
+}
+
 export interface Details {
   capital: string | null
   population: number

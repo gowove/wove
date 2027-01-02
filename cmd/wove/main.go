@@ -74,7 +74,7 @@ func prepare(args []string, stdout, stderr io.Writer) int {
 	if _, ok := generate("prepare", *dir, *ext, stderr); !ok {
 		return 1
 	}
-	fmt.Fprintf(stdout, "wove prepare: wrote %s, %s and %s\n", codegen.GoFile, codegen.ViewsFile, codegen.TSFile)
+	fmt.Fprintln(stdout, "wove prepare: wrote internal/wovegen and .wove/types")
 	return 0
 }
 

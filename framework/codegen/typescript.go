@@ -237,7 +237,7 @@ func render(fields []tsField, indent string) string {
 }
 
 // reserved are the names the generated file defines itself.
-var reserved = map[string]bool{"LoaderError": true, "Result": true, "PageLoaders": true, "LayoutLoaders": true, "APIRoutes": true}
+var reserved = map[string]bool{"LoaderError": true, "Result": true, "PageLoaders": true, "LayoutLoaders": true, "APIRoutes": true, "PublicConfig": true}
 
 var nonIdent = regexp.MustCompile(`[^A-Za-z0-9_]+`)
 
