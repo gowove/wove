@@ -35,6 +35,9 @@ type App struct {
 	Shared []contract.SharedValue
 	// Dev is true in development, where error messages show the error's text.
 	Dev bool
+	// Dependencies are the values the app provides for LoadWith loaders, each
+	// keyed by its own type (decision 0054).
+	Dependencies []any
 }
 
 // PageRoute is one page and its route pattern.
@@ -198,6 +201,7 @@ func Engine(t *testing.T, newEngine NewEngine) {
 		{"RouteMiddleware", testMiddleware},
 		{"SharedValues", testShared},
 		{"LoadersShareRequestsWithOnce", testOnce},
+		{"LoadersReceiveDependencies", testDependencies},
 		{"StartupChecks", testStartupChecks},
 	}
 	for _, tt := range tests {
@@ -804,5 +808,29 @@ func testOnce(t *testing.T, h harness) {
 	}
 	if res := h.serve(app, "/"); res.page.Props.Loaders["user"].Data != "ada" {
 		t.Errorf("shared call result %+v: it must see values route middleware provided", res.page.Props.Loaders["user"])
+	}
+}
+
+// Services is a dependency for the suite's LoadWith tests.
+type Services struct{ Greeting string }
+
+func testDependencies(t *testing.T, h harness) {
+	greet := contract.LoadWith[Services, string]{Name: "greeting", Func: func(_ context.Context, s Services, in contract.Input) (string, error) {
+		return s.Greeting + ", " + in.Params["name"], nil
+	}}
+	app := App{
+		Dependencies: []any{Services{Greeting: "Hej"}},
+		Pages:        []PageRoute{page("/hello/[name]", contract.Page{View: "hello", Loaders: []contract.Loader{greet}})},
+	}
+	if res := h.serve(app, "/hello/Wove"); res.page.Props.Loaders["greeting"].Data != "Hej, Wove" {
+		t.Errorf("result %+v: a LoadWith loader receives the provided value (decision 0054)", res.page.Props.Loaders["greeting"])
+	}
+	app.Dependencies = nil
+	if _, err := h.newEngine(withRecorder(app)); err == nil {
+		t.Error("a LoadWith loader whose dependency isn't provided must fail at startup")
+	}
+	app.Dependencies = []any{Services{}, Services{}}
+	if _, err := h.newEngine(withRecorder(app)); err == nil {
+		t.Error("providing one dependency type twice must fail at startup")
 	}
 }

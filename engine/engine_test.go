@@ -605,3 +605,48 @@ func TestAPIBodyLimitAndErrors(t *testing.T) {
 		}
 	}
 }
+
+type greeter interface{ Greet(name string) string }
+
+type swedish struct{}
+
+func (swedish) Greet(name string) string { return "Hej, " + name }
+
+func TestProvideAndAPIWith(t *testing.T) {
+	r := &fakeRenderer{}
+	e := newTestEngine(r, false)
+	// Provide with an interface type: loaders and routes ask for greeter.
+	engine.Provide[greeter](e, swedish{})
+	e.Page("/hello/[name]", contract.Page{View: "hello", Loaders: []contract.Loader{
+		contract.LoadWith[greeter, string]{Name: "greeting", Func: func(_ context.Context, g greeter, in contract.Input) (string, error) {
+			return g.Greet(in.Params["name"]), nil
+		}},
+	}})
+	type in struct {
+		Name string `path:"name"`
+	}
+	engine.APIWith(e, http.MethodGet, "/api/hello/[name]", func(_ context.Context, g greeter, i in) (string, error) {
+		return g.Greet(i.Name), nil
+	})
+	h := build(t, e)
+	serve(t, h, "GET", "/hello/Wove", "")
+	if got := r.lastPage.Props.Loaders["greeting"].Data; got != "Hej, Wove" {
+		t.Errorf("loader: %v", got)
+	}
+	if got := strings.TrimSpace(serve(t, h, "GET", "/api/hello/Wove", "").Body.String()); got != `"Hej, Wove"` {
+		t.Errorf("API route: %s", got)
+	}
+
+	// A route whose dependency isn't provided fails at startup.
+	e = newTestEngine(&fakeRenderer{}, false)
+	engine.APIWith(e, http.MethodGet, "/api/x", func(context.Context, greeter, struct{}) (int, error) { return 1, nil })
+	if _, err := e.Build(); err == nil || !strings.Contains(err.Error(), "greeter") {
+		t.Errorf("missing API dependency: %v", err)
+	}
+	e = newTestEngine(&fakeRenderer{}, false)
+	engine.Provide[greeter](e, swedish{})
+	engine.Provide[greeter](e, swedish{})
+	if _, err := e.Build(); err == nil {
+		t.Error("a type provided twice must fail at startup")
+	}
+}

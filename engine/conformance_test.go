@@ -29,6 +29,9 @@ func newEngine(app conformance.App) (http.Handler, error) {
 	for _, p := range app.Pages {
 		e.Page(p.Pattern, p.Page)
 	}
+	for _, d := range app.Dependencies {
+		e.ProvideValue(d)
+	}
 	return e.Build()
 }
 
