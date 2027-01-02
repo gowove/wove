@@ -45,7 +45,8 @@ jobs:
 
   bench:
     # Micro-benchmarks (testing.md): on pull requests, compared side by side
-    # with the base branch (decision 0016); on main, recorded.
+    # with the base branch (decision 0016), failing above a 10% slowdown
+    # (decision 0053); on main, recorded.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -57,7 +58,9 @@ jobs:
       - run: echo "GOFLAGS=-mod=readonly" >> "$GITHUB_ENV"
       - name: Compare with the base branch
         if: github.event_name == 'pull_request'
-        run: scripts/bench-compare.sh "${{ github.event.pull_request.base.sha }}" "${{ github.sha }}" 5 | tee -a "$GITHUB_STEP_SUMMARY"
+        run: |
+          set -o pipefail
+          scripts/bench-compare.sh "${{ github.event.pull_request.base.sha }}" "${{ github.sha }}" 5 | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Record
         if: github.event_name != 'pull_request'
         run: go test -run='^$' -bench=. -benchmem -count=5 ./... | tee bench.txt
