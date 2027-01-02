@@ -650,3 +650,22 @@ func TestProvideAndAPIWith(t *testing.T) {
 		t.Error("a type provided twice must fail at startup")
 	}
 }
+
+// oddRoute is an APIRoute that's neither typed nor a contract.Handler.
+type oddRoute struct{}
+
+func (oddRoute) RouteMethod() string { return http.MethodGet }
+func (oddRoute) RoutePath() string   { return "" }
+
+func TestAPIRouteChecks(t *testing.T) {
+	e := newTestEngine(&fakeRenderer{}, false)
+	e.APIRoute("/api/odd", oddRoute{})
+	if _, err := e.Build(); err == nil || !strings.Contains(err.Error(), "neither a typed route") {
+		t.Errorf("an unknown kind of route: %v", err)
+	}
+	e = newTestEngine(&fakeRenderer{}, false)
+	e.APIRoute("/api/x", contract.Handler{Method: "FETCH", Handler: http.NotFoundHandler()})
+	if _, err := e.Build(); err == nil || !strings.Contains(err.Error(), `"FETCH"`) {
+		t.Errorf("an unknown method: %v", err)
+	}
+}
